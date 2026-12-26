@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from html import unescape
 from html.parser import HTMLParser
 import json
 import re
 import urllib.parse
+
+from .metadata import video_objects, video_title
 
 
 def _balanced_json(text: str, start: int) -> str | None:
@@ -84,10 +87,38 @@ def _clean_stream_url(value: str) -> str | None:
 class VideoCandidate:
     """一项正文视频。同一播放器的多个 source 按声明顺序尝试。"""
     urls: tuple[str, ...]
+    # 页面声明仅用于辨认，不参与轨道选择、空间判断或成品校验。
+    title: str | None = None
+    duration: str = ""
+    height: int = 0
+    size: int = 0
 
     @property
     def url(self) -> str:
         return self.urls[0]
+
+
+def _candidate(urls: tuple[str, ...], details: list[dict]) -> VideoCandidate:
+    # 同一资源的多处声明可能冲突。只采用能唯一确定的字段。
+    def field(*keys: str) -> str:
+        values = set()
+        for attrs in details:
+            for key in keys:
+                raw = attrs.get(key)
+                if isinstance(raw, (str, int, float)) and str(raw).strip():
+                    values.add(str(raw).strip())
+                    break
+        return values.pop() if len(values) == 1 else ""
+
+    title = video_title(field("data-title", "data-video-title", "title", "aria-label"))
+    episode = field("data-episode")
+    if re.fullmatch(r"\d{1,6}", episode) and f"第{episode}集" not in (title or ""):
+        title = f"第{episode}集 {title or ''}".rstrip()
+    height = field("data-height", "data-quality").removesuffix("p")
+    size = field("data-size")
+    return VideoCandidate(urls, title, field("data-duration"),
+                          int(height) if re.fullmatch(r"\d{1,5}", height) else 0,
+                          int(size) if re.fullmatch(r"\d{1,18}", size) else 0)
 
 
 def _script_streams(script: str):
@@ -132,6 +163,8 @@ class _PageVideos(HTMLParser):
         self.base = page_url
         self.rendered = rendered
         self.groups: list[list[str]] = []
+        self.descriptions: list[tuple[list[str], dict]] = []
+        self.json_ld = False
         self.excluded: set[str] = set()
         self.stack: list[tuple[str, bool, list[str] | None]] = []
 
@@ -158,6 +191,9 @@ class _PageVideos(HTMLParser):
         labels = f"{values.get('class') or ''} {values.get('id') or ''}"
         blocked = blocked or tag in ("aside", "audio", "picture", "template") or bool(_NON_BODY.search(labels))
         self.add(values.get("data-preview"), True)
+        if tag == "script":
+            self.json_ld = (values.get("type") or "").partition(";")[0].strip().lower() == "application/ld+json"
+        start = len(self.groups)
         if tag == "video":
             group = []
             self.groups.append(group)
@@ -173,6 +209,10 @@ class _PageVideos(HTMLParser):
             self.add(values.get("data-video") or values.get("data-src") or values.get("data-url"), blocked)
             if tag == "a":
                 self.add(values.get("href"), blocked)
+        # 保存组引用，等嵌套的 source 解析完成后再与最终候选关联。
+        if not blocked and tag != "source":
+            for added in self.groups[start:]:
+                self.descriptions.append((added, values))
         if tag not in _VOID_TAGS:
             self.stack.append((tag, blocked, group))
 
@@ -184,6 +224,19 @@ class _PageVideos(HTMLParser):
 
     def handle_data(self, data):
         tag, blocked, _ = self.stack[-1] if self.stack else ("", False, None)
+        if tag == "script" and self.json_ld and not blocked:
+            for node in video_objects(data):
+                name = node.get("name") or node.get("headline")
+                attrs = {"title": unescape(name) if isinstance(name, str) else "",
+                         "data-duration": node.get("duration"), "data-height": node.get("height"),
+                         "data-size": node.get("contentSize"), "data-episode": node.get("episodeNumber")}
+                for key in ("contentUrl", "embedUrl"):
+                    if isinstance(address := node.get(key), str) and address:
+                        try:
+                            url = urllib.parse.urljoin(self.base, address)
+                        except ValueError:
+                            continue
+                        self.descriptions.append(([url], attrs))
         if tag != "style" and (not self.rendered or blocked or tag == "script"):
             for url, excluded in _script_streams(data):
                 if blocked or excluded or not self.rendered:
@@ -221,7 +274,14 @@ def extract_video_candidates(html: str, page_url: str, *,
             merged = groups.pop(other)
             sources.update(merged)
             owner.update(dict.fromkeys(merged, first))
-    return tuple(VideoCandidate(tuple(sources)) for sources in groups.values())
+    # 按带查询参数的完整 URL 对应。不能用去签名后的显示地址或 JSON 顺序猜测。
+    details: dict[int, list[dict]] = {}
+    for group, attrs in parser.descriptions:
+        for url in group:
+            if url in owner:
+                details.setdefault(owner[url], []).append(attrs)
+                break
+    return tuple(_candidate(tuple(sources), details.get(i, [])) for i, sources in groups.items())
 
 
 def extract_stream_urls(html: str, page_url: str) -> list[str]:

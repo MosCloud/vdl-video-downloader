@@ -45,13 +45,12 @@ def media_filename_stem(value: object) -> str | None:
     return value.encode("utf-8", "replace")[:200].decode("utf-8", "ignore").rstrip(" .") or None
 
 
-def _video_names(text: str) -> list[str]:
+def video_objects(text: str):
     """只跟随描述正文的关系，避免把作者、站点或推荐列表当成视频。"""
     try:
         pending = [json.loads(text)]
     except (ValueError, RecursionError):
-        return []
-    names = []
+        return
     while pending:
         node = pending.pop()
         if isinstance(node, list):
@@ -61,11 +60,13 @@ def _video_names(text: str) -> list[str]:
             if not isinstance(types, list):
                 types = [types]
             if any(isinstance(t, str) and t.rsplit("/", 1)[-1] == "VideoObject" for t in types):
-                name = node.get("name") or node.get("headline")
-                if isinstance(name, str):
-                    names.append(unescape(name))
+                yield node
             pending.extend(node[key] for key in ("@graph", "mainEntity", "video") if key in node)
-    return names
+
+
+def _video_names(text: str) -> list[str]:
+    return [unescape(name) for node in video_objects(text)
+            if isinstance(name := node.get("name") or node.get("headline"), str)]
 
 
 class _PageTitle(HTMLParser):
@@ -125,9 +126,11 @@ class _PageTitle(HTMLParser):
             self.text.clear()
 
 
-def _page_stem(raw: str, sites: set[str]) -> str | None:
+def video_title(raw: str, sites: set[str] | None = None) -> str | None:
     value = " ".join(raw.split())
-    for site in sites:
+    if re.search(r"https?://|[?&][^\s=]+=|\b(?:token|signature|sig)=", value, re.I):
+        return None
+    for site in sites or ():
         if value.casefold() == site:
             return None
         value = re.sub(r"\s*[-–—|_·]\s*" + re.escape(site) + "$", "", value, flags=re.I)
@@ -146,7 +149,7 @@ def playback_page_title(html: str) -> str | None:
     sites = {" ".join(value.split()).casefold() for key in ("og:site_name", "application-name")
              for value in parser.metadata.get(key, []) if value.strip()}
     for key in ("heading", "json", "h1", "og:title", "twitter:title", "title"):
-        names = {stem for value in parser.metadata.get(key, []) if (stem := _page_stem(value, sites))}
+        names = {stem for value in parser.metadata.get(key, []) if (stem := video_title(value, sites))}
         if len(names) == 1:
             return names.pop()
     return None

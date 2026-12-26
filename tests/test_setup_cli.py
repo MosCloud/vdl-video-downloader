@@ -43,14 +43,19 @@ class SetupCLI(unittest.TestCase):
                       str(self.home / "Downloads"), "内置", "ffmpeg", "ffprobe", "yt-dlp", "Playwright"):
             self.assertIn(value, out)
         self.assertRegex(out, r"并发.*\b16\b")
+        self.assertRegex(out, r"清晰度.*best.*内置")
+        self.assertRegex(out, r"校验.*full.*内置")
         self.assertEqual(list(self.home.iterdir()), [self.ffmpeg])
 
     def test_doctor_effective_directory_and_concurrency_sources(self):
         self.config.parent.mkdir()
-        self.config.write_text(json.dumps({"download_dir": "~/My videos", "concurrency": 7}))
+        self.config.write_text(json.dumps({"download_dir": "~/My videos", "concurrency": 7,
+                                           "quality": "720p", "verify": "quick"}))
         out = self.cli("--doctor").stdout
         self.assertIn(str(self.home / "My videos"), out)
         self.assertRegex(out, r"目录.*配置文件")
+        self.assertRegex(out, r"清晰度.*720p.*配置文件")
+        self.assertRegex(out, r"校验.*quick.*配置文件")
         self.env["VDL_DOWNLOAD_DIR"] = str(self.home / "override")
         out = self.cli("--doctor").stdout
         self.assertIn(self.env["VDL_DOWNLOAD_DIR"], out)
@@ -88,7 +93,8 @@ class SetupCLI(unittest.TestCase):
         self.env["VDL_DOWNLOAD_DIR"] = str(self.home / "override")
         self.cli("--init-config")
         self.assertEqual(json.loads(self.config.read_text(encoding="utf-8")),
-                         {"download_dir": "~/Downloads", "concurrency": 16})
+                         {"download_dir": "~/Downloads", "concurrency": 16,
+                          "quality": "best", "verify": "full"})
         self.config.write_text('{"concurrency": 3}')
         self.cli("--init-config", expected=1)
         self.assertEqual(self.config.read_text(), '{"concurrency": 3}')

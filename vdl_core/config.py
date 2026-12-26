@@ -1,11 +1,15 @@
 from collections.abc import Callable
 import json
 import os
+import re
 
 DEFAULT_DOWNLOAD_DIR = os.environ.get("VDL_DOWNLOAD_DIR") or os.path.join(
     os.path.expanduser("~"), "Downloads"
 )
 DEFAULT_CONCURRENCY = 16
+DEFAULT_QUALITY = "best"
+DEFAULT_VERIFY = "full"
+VERIFY_LEVELS = ("quick", "full", "deep")
 CONFIG_PATH = "~/Library/Application Support/vdl/config.json"
 
 
@@ -17,7 +21,8 @@ def init_config() -> str:
     """独占创建配置模板，不保存本次环境变量的覆盖值。"""
     path = config_path()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    defaults = {"download_dir": "~/Downloads", "concurrency": DEFAULT_CONCURRENCY}
+    defaults = {"download_dir": "~/Downloads", "concurrency": DEFAULT_CONCURRENCY,
+                "quality": DEFAULT_QUALITY, "verify": DEFAULT_VERIFY}
     with open(path, "x", encoding="utf-8") as stream:
         json.dump(defaults, stream, indent=2)
         stream.write("\n")
@@ -61,6 +66,18 @@ def load_config(notify: Callable[[str], None], *, warn_missing: bool = True) -> 
             options["concurrency"] = value
         else:
             notify("配置项 concurrency 需要 1–32 的整数，已忽略。")
-    if data.keys() - {"download_dir", "concurrency"}:
-        notify("已忽略未知配置项，仅支持 download_dir 和 concurrency。")
+    if "quality" in data:
+        value = data["quality"]
+        quality = str(value).strip().lower() if type(value) in (int, str) else ""
+        if quality in ("best", "worst") or re.fullmatch(r"[1-9][0-9]*p?", quality):
+            options["quality"] = quality
+        else:
+            notify("配置项 quality 需要 best、worst 或正整数高度（如 720p），已忽略。")
+    if "verify" in data:
+        if data["verify"] in VERIFY_LEVELS:
+            options["verify"] = data["verify"]
+        else:
+            notify("配置项 verify 需要 quick、full 或 deep，已忽略。")
+    if data.keys() - {"download_dir", "concurrency", "quality", "verify"}:
+        notify("已忽略未知配置项，仅支持 download_dir、concurrency、quality 和 verify。")
     return options

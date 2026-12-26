@@ -60,6 +60,8 @@ class MediaHandler(SimpleHTTPRequestHandler):
             self.send_header("Location", f"http://localhost:{self.server.server_port}/index.m3u8")
             self.end_headers()
             return
+        if self.path.startswith("/real.mp4?lesson=3&"):
+            self.path = "/short.mp4"
         if self.path == "/clip.mp4":
             self.serve_direct()
             return
@@ -117,6 +119,12 @@ class MediaHandler(SimpleHTTPRequestHandler):
                 start, end = 0, len(body) - 1
             status, content_range = 206, f"bytes {start}-{end}/{len(payload)}"
         self.send_response(status)
+        if not range_header and self.server.direct_probed and self.server.direct_mode == "cut-chunk":
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("ETag", self.server.etag)
+            self.end_headers()
+            self.wfile.write(b"1000\r\n" + body[:1024])
+            return
         self.send_header("Content-Length", str(len(body)))
         self.send_header("ETag", self.server.etag)
         if self.server.content_disposition:
@@ -394,18 +402,73 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 super().do_GET()
 
         self.server.RequestHandlerClass = partial(Observed, directory=self.site)
-        self.check_exit(self.cli("index.m3u8", "-c", "1"), 0)
+        # 启动器与直接运行脚本可能找到不同版本的 FFmpeg。逐字节比较前统一封装工具。
+        tool = {"VDL_FFMPEG": str(FFMPEG)}
+        self.check_exit(self.cli("index.m3u8", "-c", "1", env=tool), 0)
         self.assertEqual(samples, [1, 1, 1])
         self.assertFalse(folder.exists())
         samples.clear()
         result = subprocess.run(
             [sys.executable, ROOT / "vdl.py", self.url + "/index.m3u8"],
-            env=self.environment(), capture_output=True, text=True, timeout=15,
+            env={**self.environment(), **tool}, capture_output=True, text=True, timeout=15,
         )
         self.check_exit(result, 0)
         self.assertEqual(max(samples), 2)
         saved, = folder.glob("*.mp4")
         self.assertEqual(saved.read_bytes(), self.output.read_bytes())
+
+    def test_config_quality_and_verify_apply_to_downloads_only(self):
+        self.make_hls_quality("high", 720)
+        (self.site / "master.m3u8").write_text(
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION=320x180\nindex.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\nhigh.m3u8\n"
+        )
+        self.config.write_text('{"quality": 180, "verify": "quick"}')
+        target = self.directory / "configured"
+        process, terminal = self.open_terminal("master.m3u8", download_dir=target)
+        preview = self.read_terminal(terminal, "[回车] 开始下载")
+        self.assertRegex(preview, r"清晰度\s+180p")
+        self.assertRegex(preview, r"校验.*quick")
+        self.assertFalse(target.exists())
+        self.assertFalse(any(p.endswith(".ts") for p in self.server.requests))
+        os.write(terminal, b"\n")
+        transcript = self.read_terminal(terminal)
+        self.assertEqual(process.wait(timeout=10), 0, transcript)
+        self.assertIn("--verify quick", transcript)
+        self.assertNotIn("/high.m3u8", self.server.requests)
+        saved, = target.glob("*.mp4")
+        self.server.requests.clear()
+        result = self.cli("master.m3u8", "-q", "best", "--verify", "full")
+        self.check_exit(result, 0)
+        self.assertIn("全量解码无错误", result.stdout)
+        self.assertNotIn("/index.m3u8", self.server.requests)
+        for path, height in ((saved, "180"), (self.output, "720")):
+            actual = subprocess.check_output([
+                str(Path(FFMPEG).with_name("ffprobe")), "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=height", "-of", "csv=p=0", path,
+            ], text=True, timeout=15)
+            self.assertEqual(actual.strip(), height)
+        result = self.cli("real.mp4", "--no-verify", "-o", self.directory / "skip.mp4")
+        self.check_exit(result, 0)
+        self.assertIn("--no-verify", result.stdout)
+        self.assertNotIn("--verify quick", result.stdout)
+        result = subprocess.run([ROOT / "vdl", "--verify-file", saved], env=self.environment(),
+                                text=True, capture_output=True, timeout=15)
+        self.check_exit(result, 0)
+        self.assertIn("全量解码无错误", result.stdout)
+
+        self.config.write_text('{"quality": "worst"}')
+        process, terminal = self.open_terminal("master.m3u8")
+        self.assertRegex(self.read_terminal(terminal, "[回车] 开始下载"), r"清晰度\s+180p")
+        os.write(terminal, b"1\n")
+        self.read_terminal(terminal, "编号（回车返回）")
+        os.write(terminal, b"2\n")
+        self.assertRegex(self.read_terminal(terminal, "[回车] 开始下载"), r"清晰度\s+720p")
+        os.write(terminal, b"\n")
+        transcript = self.read_terminal(terminal)
+        self.assertEqual(process.wait(timeout=10), 0, transcript)
+        self.assertIn("已确认实际清晰度: 720p", transcript)
 
     def test_terminal_preview_cancel_starts_no_media_or_output(self):
         target = self.directory / "uncreated"
@@ -621,6 +684,130 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(height.strip(), "720")
         self.assertFalse(target.with_suffix(".mp4.parts").exists())
 
+    def quality_page(self, *masters):
+        self.make_hls_quality("medium", 720)
+        self.make_hls_quality("high", 1080)
+        levels = {
+            180: "#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=320x180\nindex.m3u8\n",
+            720: "#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\nmedium.m3u8\n",
+            1080: "#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1920x1080\nhigh.m3u8\n",
+        }
+        videos = []
+        for index, heights in enumerate(masters, 1):
+            name = f"master-{index}.m3u8"
+            (self.site / name).write_text("#EXTM3U\n" + "".join(levels[h] for h in heights))
+            videos.append(f'<video src="/{name}"></video>')
+        (self.site / "quality.html").write_text("<html><h1>画面实验</h1>" + "".join(videos) + "</html>")
+
+    def test_config_first_item_above_limit_leaves_other_videos_selectable(self):
+        self.quality_page((1080,), (720, 1080))
+        self.config.write_text('{"quality": "720p"}')
+        target = self.directory / "chosen"
+        for action in (b"q\n", b"2\n"):
+            process, terminal = self.open_terminal("quality.html", download_dir=target)
+            choices = self.read_terminal(terminal, "编号（回车返回）")
+            self.assertIn("视频 #1", choices)
+            self.assertIn("没有不超过 720p", choices)
+            self.assertNotIn("/master-2.m3u8", self.server.requests)
+            self.assertFalse(target.exists())
+            os.write(terminal, action)
+            if action == b"q\n":
+                self.assertEqual(process.wait(timeout=10), 0)
+                continue
+            preview = self.read_terminal(terminal, "[回车] 开始下载")
+            self.assertIn("画面实验 - 02.mp4", preview)
+            self.assertRegex(preview, r"清晰度\s+720p")
+            self.assertFalse(any(p.endswith(".ts") for p in self.server.requests))
+            os.write(terminal, b"\n")
+            log = self.read_terminal(terminal)
+            self.assertEqual(process.wait(timeout=10), 0, log)
+            self.assertIn("已确认实际清晰度: 720p", log)
+            self.assertNotIn("/high.m3u8", self.server.requests)
+            self.assertEqual([p.name for p in target.iterdir()], ["画面实验 - 02.mp4"])
+
+    def test_config_manual_quality_applies_to_titled_subset(self):
+        self.quality_page((180, 720, 1080), (180, 1080), (720, 1080))
+        page = self.site / "quality.html"
+        html = re.sub(r'<video src="/master-(\d+)', r'<video title="课程\1" src="/master-\1',
+                      page.read_text())
+        page.write_text(html)
+        self.config.write_text('{"quality": "180p", "verify": "quick"}')
+        target = self.directory / "chosen"
+        process, terminal = self.open_terminal("quality.html", download_dir=target)
+        first = self.read_terminal(terminal, "[回车] 开始下载")
+        self.assertRegex(first, r"清晰度\s+180p")
+        os.write(terminal, b"1\n2\nv\n3,1\n")
+        batch = self.read_terminal(terminal, "确认下载")
+        self.assertIn("校验 quick", batch)
+        self.assertRegex(batch, r"#3 [^\n]*720p[^\n]*03 - 课程3\.mp4")
+        self.assertRegex(batch, r"#1 [^\n]*720p[^\n]*01 - 课程1\.mp4")
+        self.assertFalse(target.exists())
+        self.assertFalse(any(path.endswith(".ts") for path in self.server.requests))
+        os.write(terminal, b"\n")
+        log = self.read_terminal(terminal)
+        self.assertEqual(process.wait(timeout=12), 0, log)
+        self.assertIn("快速校验通过 2", log)
+        self.assertEqual(log.count("已确认实际清晰度: 720p"), 2)
+        self.assertNotIn("/master-2.m3u8", self.server.requests)
+        segments = [path for path in self.server.requests if path.endswith(".ts")]
+        self.assertTrue(segments and all(path.startswith("/medium") for path in segments))
+        self.assertEqual({p.name for p in target.iterdir()}, {"03 - 课程3.mp4", "01 - 课程1.mp4"})
+
+    def test_terminal_all_carries_manual_quality_to_each_download(self):
+        self.quality_page((720, 1080), (720, 1080))
+        target = self.directory / "new"
+        process, terminal = self.open_terminal("quality.html", download_dir=target)
+        self.read_terminal(terminal, "[回车] 开始下载")
+        os.write(terminal, b"1\n1\na\n")
+        batch = self.read_terminal(terminal, "确认下载")
+        self.assertFalse(target.exists())
+        self.assertFalse(any(path.endswith(".ts") for path in self.server.requests))
+        os.write(terminal, b"\n")
+        transcript = self.read_terminal(terminal)
+        self.assertEqual(process.wait(timeout=10), 0, transcript)
+        self.assertRegex(batch, r"#1 [^\n]*720p")
+        self.assertRegex(batch, r"#2 [^\n]*720p")
+        segments = [path for path in self.server.requests if path.endswith(".ts")]
+        self.assertTrue(segments)
+        self.assertTrue(all(path.startswith("/medium") for path in segments), segments)
+        outputs = list(target.glob("*.mp4"))
+        self.assertEqual(len(outputs), 2)
+        for path in outputs:
+            height = subprocess.check_output([
+                Path(FFMPEG).with_name("ffprobe"), "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=height", "-of", "csv=p=0", path,
+            ], text=True, timeout=15)
+            self.assertEqual(height.strip(), "720")
+
+    def test_terminal_switch_and_subset_distinguish_explicit_from_automatic_quality(self):
+        self.quality_page((180, 720), (720, 1080), (1080,), (180,))
+        process, terminal = self.open_terminal("quality.html")
+        self.read_terminal(terminal, "[回车] 开始下载")
+        os.write(terminal, b"1\n\na\n")
+        batch = self.read_terminal(terminal, "确认下载")
+        self.assertRegex(batch, r"#1 [^\n]*720p")
+        self.assertRegex(batch, r"#2 [^\n]*1080p")
+        os.write(terminal, b"q\n")
+        self.assertEqual(process.wait(timeout=10), 0)
+
+        self.server.requests.clear()
+        process, terminal = self.open_terminal("quality.html")
+        self.read_terminal(terminal, "[回车] 开始下载")
+        os.write(terminal, b"1\n2\nv\n2\nv\n2-4\n")
+        batch = self.read_terminal(terminal, "确认下载")
+        self.assertNotIn("/high.m3u8", self.server.requests)
+        self.assertRegex(batch, r"#2 [^\n]*720p")
+        self.assertIn("视频 #3 解析失败", batch)
+        self.assertIn("没有不超过 720p 的清晰度", batch)
+        self.assertRegex(batch, r"#4 [^\n]*180p[^\n]*720p 不可用")
+        os.write(terminal, b"\n")
+        transcript = self.read_terminal(terminal)
+        self.assertEqual(process.wait(timeout=10), 1, transcript)
+        self.assertIn("批量下载成功 2/3", transcript)
+        self.assertIn("--candidate 3", transcript)
+        self.assertEqual(sorted(path.name for path in self.directory.glob("*.mp4")),
+                         ["画面实验 - 02.mp4", "画面实验 - 04.mp4"])
+
     def test_terminal_preview_eof_and_interrupt_create_no_output(self):
         for action, status in (("eof", 0), ("interrupt", 130)):
             with self.subTest(action=action):
@@ -672,6 +859,39 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertNotIn("下载预览", transcript)
                 self.assertEqual(len(list(target.glob("*.mp4"))), 1)
 
+    def test_progress_respects_terminal_width_and_plain_logs(self):
+        for width in (80, 36):
+            with self.subTest(columns=width):
+                from unittest.mock import patch
+                with patch.dict(os.environ, COLUMNS=str(width), NO_COLOR="1"):
+                    process, terminal = self.open_terminal(
+                        "index.m3u8", "--yes", download_dir=self.directory / f"tty-{width}")
+                output = self.read_terminal(terminal)
+                self.assertEqual(process.wait(timeout=10), 0, output)
+                self.assertNotIn("下载预览", output)
+                self.assertNotIn("\x1b", output)
+                self.assertEqual("█" * 20 in output, width == 80)
+                self.assertLess(output.index("100.0%"), output.index("合并分片并封装"))
+                self.assertLess(output.index("合并分片并封装"), output.index("校验中"))
+                self.assertLess(output.index("校验中"), output.index("下载完成，校验通过"))
+
+        for source in ("index.m3u8", "real.mp4"):
+            with self.subTest(source=source):
+                destination = self.directory / (source + ".mp4")
+                result = subprocess.run(self.command(source, "-o", destination), stdin=subprocess.DEVNULL,
+                                        capture_output=True, env=self.environment(), timeout=15)
+                self.check_exit(result, 0)
+                self.assertNotIn(b"\r", result.stdout)
+                self.assertNotIn(b"\x1b", result.stdout)
+                log = result.stdout.decode()
+                self.assertNotIn("下载预览", log)
+                self.assertIn("解析中", log)
+                self.assertIn("下载中", log)
+                self.assertIn("全量解码无错误", log)
+                self.assertIn("用时", log)
+                self.assertEqual(log.count(str(destination)), 1)
+                self.assertTrue(destination.is_file())
+
     def test_batch_file_preserves_line_numbers_and_continues(self):
         listing = self.directory / "下载清单.txt"
         listing.write_text(
@@ -697,6 +917,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                 timeout=15, env=self.environment())
         self.check_exit(result, 0)
         self.assertIn("查询结果 1/1 个地址成功", result.stdout)
+        self.assertNotIn("视频成功", result.stdout)
         self.assertEqual(self.server.requests, ["/index.m3u8?v=1&n=2"])
         self.assertFalse(target.exists())
         result = subprocess.run(cmd, input=listing, capture_output=True, text=True,
@@ -750,6 +971,83 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("清单第 4 行", result.stdout)
         self.assertEqual(self.server.requests, ["/index.m3u8"])
 
+    def test_batch_two_pages_counts_videos_and_retries_only_missing(self):
+        for page, pair in (("one", "ab"), ("two", "cd")):
+            (self.site / f"{page}.html").write_text(
+                f"<h1>{page}</h1>" + "".join(f'<video src="/{n}.mp4"></video>' for n in pair))
+        for name in "abc":
+            shutil.copyfile(self.site / "real.mp4", self.site / f"{name}.mp4")
+        listing = self.directory / "list.txt"
+        listing.write_text(f"{self.url}/one.html\n# lesson\n{self.url}/two.html\n")
+        target = self.directory / "out"
+        command = [ROOT / "vdl", "-a", listing, "--engine", "native", "-o", str(target) + "/",
+                   "--retries", "1"]
+        result = subprocess.run([*command, "--all"], capture_output=True, text=True,
+                                timeout=30, env=self.environment())
+        self.check_exit(result, 1)
+        self.assertIn("下载结果 1/2 个地址成功", result.stdout)
+        self.assertIn("视频成功 3/4", result.stdout)
+        self.assertIn("已完成 1 · 失败 0 · 等待 0", result.stdout)
+        self.assertIn("已完成 0 · 失败 1 · 等待 0", result.stdout)
+        self.assertIn("校验通过 3", result.stdout)
+        self.assertIn("失败 1", result.stdout)
+        self.assertIn("用时", result.stdout)
+        self.assertIn("--lines 3 --candidate 2", result.stdout)
+        self.assertIn("顺序", result.stdout)
+        saved = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in target.glob("*.mp4")}
+        self.assertEqual(len(saved), 3)
+        shutil.copyfile(self.site / "real.mp4", self.site / "d.mp4")
+        self.server.requests.clear()
+        result = subprocess.run([*command, "--lines", "3", "--candidate", "2"],
+                                capture_output=True, text=True, timeout=15, env=self.environment())
+        self.check_exit(result, 0)
+        self.assertEqual(set(self.server.requests), {"/two.html", "/d.mp4"})
+        self.assertEqual(saved, {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in saved})
+        self.assertEqual(len(list(target.glob("*.mp4"))), 4)
+
+    def test_batch_failed_single_transfer_counts_as_a_known_video(self):
+        for title, source in (("one", "real.mp4"), ("two", "index.m3u8")):
+            (self.site / f"{title}.html").write_text(
+                f'<html><h1>{title}</h1><video src="/{source}"></video></html>')
+        self.server.reject_segment = True
+        target = self.directory / "out"
+        listing = self.directory / "list.txt"
+        listing.write_text(f"{self.url}/one.html\n{self.url}/two.html\n")
+        command = [ROOT / "vdl", "-a", listing, "--all", "--engine", "native",
+                   "--retries", "1", "-o", str(target) + "/"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=20,
+                                env=self.environment())
+        self.check_exit(result, 1)
+        self.assertIn("下载结果 1/2 个地址成功", result.stdout)
+        self.assertIn("视频成功 1/2 · 失败 1", result.stdout)
+        self.assertNotIn("视频数未知", result.stdout)
+        self.assertIn("已保留 2 个分片", result.stdout)
+        self.assertIn("--lines 2", result.stdout)
+        first, = target.glob("*.mp4")
+        before = first.read_bytes(), first.stat().st_mtime_ns
+        self.server.requests.clear()
+        self.server.reject_segment = False
+        retried = subprocess.run([*command, "--lines", "2"], capture_output=True, text=True,
+                                 timeout=20, env=self.environment())
+        self.check_exit(retried, 0)
+        self.assertEqual(set(self.server.requests), {"/two.html", "/index.m3u8", "/index2.ts"})
+        self.assertEqual(before, (first.read_bytes(), first.stat().st_mtime_ns))
+        self.assertEqual(len(list(target.glob("*.mp4"))), 2)
+
+    def test_batch_summary_distinguishes_sample_and_verification(self):
+        listing = f"{self.url}/index.m3u8\n" * 2
+        for option, status in ((["--no-verify"], "未校验 2"),
+                               (["--verify", "quick"], "快速校验通过 2")):
+            with self.subTest(option=option):
+                result = subprocess.run(
+                    [ROOT / "vdl", "-a", "-", "--engine", "native", "-o", self.directory,
+                     "--max-segments", "1", *option], input=listing, capture_output=True,
+                    text=True, timeout=20, env=self.environment())
+                self.check_exit(result, 0)
+                self.assertIn("样本 2", result.stdout)
+                self.assertIn(status, result.stdout)
+                self.assertNotIn("全量 2", result.stdout)
+
     def test_batch_lines_retry_failed_video_only(self):
         self.multi_page('<video src="/missing.mp4"></video>')
         listing = self.directory / "list.txt"
@@ -782,6 +1080,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             capture_output=True, text=True, timeout=20, env=self.environment())
         self.check_exit(result, 1)
         self.assertIn("失败的输入编号 1", result.stdout + result.stderr)
+        self.assertIn("视频数未知", result.stdout)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual((self.directory / "real.mp4").read_bytes(), (self.site / "real.mp4").read_bytes())
 
@@ -821,6 +1120,67 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.check_exit(self.cli("collection.html", "--candidate", "2", "-o", self.directory), 0)
         self.assertEqual((self.directory / "画面实验 - 02.mp4").read_bytes(), self.server.direct_bytes)
         self.assertNotIn("/index.m3u8", self.server.requests)
+
+    def test_multi_distinct_titles_hide_query_and_match_selected_files(self):
+        subprocess.run([
+            FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error",
+            "-i", self.site / "real.mp4", "-t", "2", "-c", "copy", self.site / "short.mp4",
+        ], check=True, timeout=15)
+        (self.site / "course.html").write_text(
+            '<html><h1>摄影课</h1><video title="构图" src="/real.mp4?lesson=1&amp;token=fixture-secret"></video>'
+            '<video aria-label="光线" data-duration="84" data-height="720" data-size="4096" '
+            'src="/real.mp4?lesson=2&amp;token=fixture-secret"></video>'
+            '<video data-title="色彩" src="/real.mp4?lesson=3&amp;token=fixture-secret"></video></html>')
+        query = self.cli("course.html?token=fixture-secret", "--info")
+        self.check_exit(query, 0)
+        self.assertIn("#1 构图", query.stdout)
+        self.assertIn("#2 光线 · 01:24 · 720p · 4.0KiB", query.stdout)
+        self.assertIn("#3 色彩", query.stdout)
+        self.assertNotIn("fixture-secret", query.stdout + query.stderr)
+        self.assertEqual(self.server.requests, [
+            "/course.html?token=fixture-secret", "/real.mp4?lesson=1&token=fixture-secret",
+        ])
+        self.assertFalse(self.output.exists())
+
+        target = self.directory / "new"
+        process, terminal = self.open_terminal("course.html", download_dir=target)
+        preview = self.read_terminal(terminal, "[回车] 开始下载")
+        self.assertIn("2. 光线 · 01:24 · 720p", preview)
+        self.assertFalse(target.exists())
+        os.write(terminal, b"v\n")
+        self.read_terminal(terminal, "编号（回车返回）")
+        os.write(terminal, b"3,1\n")
+        batch = self.read_terminal(terminal, "确认下载")
+        self.assertLess(batch.index("03 - 色彩.mp4"), batch.index("01 - 构图.mp4"))
+        self.assertFalse(target.exists())
+        os.write(terminal, b"\n")
+        transcript = self.read_terminal(terminal)
+        self.assertEqual(process.wait(timeout=10), 0, transcript)
+        self.assertNotIn("fixture-secret", preview + batch + transcript)
+        self.assertNotIn("/real.mp4?lesson=2&token=fixture-secret", self.server.requests)
+        self.assertIn("/real.mp4?lesson=3&token=fixture-secret", self.server.requests)
+        self.assertEqual({p.name for p in target.iterdir()}, {"01 - 构图.mp4", "03 - 色彩.mp4"})
+        self.assertEqual((target / "01 - 构图.mp4").read_bytes(), (self.site / "real.mp4").read_bytes())
+        self.assertEqual((target / "03 - 色彩.mp4").read_bytes(), (self.site / "short.mp4").read_bytes())
+
+    def test_multi_title_keeps_old_numbered_resume_path(self):
+        self.multi_page()
+        original = self.server.direct_bytes
+        padding = 512 * 1024
+        self.server.direct_bytes = original + (padding + 8).to_bytes(4, "big") + b"free" + bytes(padding)
+        self.server.direct_mode = "cut"
+        options = ("--candidate", "2", "-c", "1", "-o", self.directory)
+        self.check_exit(self.cli("collection.html", *options), 1)
+        legacy = self.directory / "画面实验 - 02.mp4"
+        offset = (self.directory / "画面实验 - 02.mp4.parts" / "media.part").stat().st_size
+        self.assertGreater(offset, 0)
+        page = self.site / "collection.html"
+        page.write_text(page.read_text().replace('<video src="/clip', '<video title="光线" src="/clip'))
+        self.server.direct_mode = "valid"
+        self.check_exit(self.cli("collection.html", *options), 0)
+        self.assertIn(f"bytes={offset}-", self.server.ranges)
+        self.assertEqual(legacy.read_bytes(), self.server.direct_bytes)
+        self.assertFalse((self.directory / "02 - 光线.mp4").exists())
 
     def test_terminal_multi_all_previews_then_verifies_each_video(self):
         self.multi_page()
@@ -947,13 +1307,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual((self.directory / "画面实验 - 02.mp4").read_bytes(), self.server.direct_bytes)
 
     def test_multi_cli_preserves_existing_file_and_continues_after_failure(self):
-        self.multi_page('<video src="/missing.mp4"></video>')
+        self.multi_page('<video src="/missing.mp4?token=fixture-secret"></video>')
         old = self.directory / "画面实验 - 02.mp4"
         old.write_bytes(b"previous")
         result = self.cli("collection.html", "--candidate", "1,3,2", "-o", self.directory,
                           "--retries", "1", engine="auto")
         self.check_exit(result, 1)
         self.assertIn("视频 #3 解析失败", result.stdout + result.stderr)
+        self.assertNotIn("fixture-secret", result.stdout + result.stderr)
         self.assertIn("批量下载成功 2/3", result.stdout + result.stderr)
         self.assertIn("重试本页失败项可用 --candidate 3", result.stdout + result.stderr)
         self.assertEqual(old.read_bytes(), b"previous")
@@ -961,6 +1322,17 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertTrue((self.directory / "画面实验 - 01.mp4").is_file())
         self.assertEqual(self.server.requests.count("/collection.html"), 1)
         self.assertEqual(self.server.requests.count("/index.m3u8"), 1)
+
+    def test_multi_interrupted_chunked_direct_continues_with_next_video(self):
+        self.multi_page()
+        self.server.direct_mode = "cut-chunk"
+        result = self.cli("collection.html", "--candidate", "2,1", "-o", self.directory)
+        self.check_exit(result, 1)
+        self.assertIn("直链连接中断", result.stdout)
+        self.assertIn("批量下载成功 1/2", result.stdout)
+        self.assertIn("重试本页失败项可用 --candidate 2", result.stdout)
+        self.assertFalse((self.directory / "画面实验 - 02.mp4").exists())
+        self.assertTrue((self.directory / "画面实验 - 01.mp4").is_file())
 
     def test_multi_browser_runtime_info_and_all(self):
         if importlib.util.find_spec("playwright") is None:
@@ -974,13 +1346,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             '<video preload="none" class="ad-slot"></video><script>'
             'const videos = document.querySelectorAll("video");'
             'videos[0].src = "/cl" + "ip.mp4"; videos[1].src = "/ma" + "ster.m3u8";'
+            'videos[1].title = "光线";'
             'fetch(videos[1].src).then(r => r.text()).then(t => fetch(t.trim().split("\\n").pop()));'
             'videos[2].src = "/ad" + ".mp4";</script></html>', encoding="utf-8")
         query = self.cli("dynamic.html", "--info", engine="browser")
         self.check_exit(query, 0)
         self.assertIn("2 个正文视频", query.stdout)
         self.assertRegex(query.stdout, r"#1 [^\n]+/clip\.mp4")
-        self.assertRegex(query.stdout, r"#2 [^\n]+/master\.m3u8")
+        self.assertIn("#2 光线", query.stdout)
         self.assertIn("/index.m3u8", self.server.browser_requests)
         self.assertFalse(any(path.endswith(".ts") for path in self.server.requests))
         self.assertFalse(self.output.exists())
@@ -988,7 +1361,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.check_exit(batch, 0)
         self.assertIn("批量下载成功 2/2", batch.stdout)
         self.assertEqual((self.directory / "动态页面 - 01.mp4").read_bytes(), self.server.direct_bytes)
-        self.assertTrue((self.directory / "动态页面 - 02.mp4").is_file())
+        self.assertTrue((self.directory / "02 - 光线.mp4").is_file())
         self.assertNotIn("/ad.mp4", self.server.requests)
 
     def test_multi_browser_rejects_out_of_range_on_direct_input(self):
@@ -1064,6 +1437,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.check_exit(result, 2)
         self.assertEqual(self.output.read_bytes(), b"existing output")
         self.assertEqual(unrelated.read_text(), "keep me")
+        self.assertIn("核对来源和校验失败项", result.stdout)
+        self.assertNotIn("尝试续传", result.stdout)
         self.assertEqual(len(list(workdir.rglob("seg_*.ts"))), 3)
 
     def test_refresh_does_not_publish_a_changed_playlist_as_old_plan(self):
@@ -1217,7 +1592,50 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.check_exit(result, 2)
         self.assertEqual(self.output.read_bytes(), b"existing output")
         self.assertTrue((self.directory / "video.partial.mp4").stat().st_size > 0)
+        self.assertIn("缺段", result.stdout)
+        self.assertIn("尝试续传", result.stdout)
+        self.assertNotIn("TransientError", result.stdout)
         self.assertEqual(len(list((self.directory / "video.mp4.parts").rglob("seg_*.ts"))), 2)
+
+    def test_recovery_advice_requires_real_data_and_respects_no_resume(self):
+        self.server.reject_segment = True
+        manifest = self.site / "index.m3u8"
+        original = manifest.read_text()
+        manifest.write_text(original.replace("index0.ts", "index2.ts").replace("index1.ts", "index2.ts"))
+        result = self.cli("index.m3u8", "--retries", "1")
+        self.check_exit(result, 1)
+        self.assertIn("HTTP 400", result.stdout)
+        self.assertIn("没有可用的断点", result.stdout)
+        self.assertNotIn("尝试续传", result.stdout)
+        manifest.write_text(original)
+        result = self.cli("index.m3u8", "--retries", "1", "--no-resume")
+        self.check_exit(result, 1)
+        self.assertIn("已保留 2 个分片", result.stdout)
+        self.assertIn("已禁用续传", result.stdout)
+        self.server.direct_mode = "cut"
+        self.server.etag = 'W/"weak"'
+        result = self.cli("clip.mp4", "-c", "1")
+        self.check_exit(result, 1)
+        self.assertIn("重试将重新下载", result.stdout)
+        self.assertNotIn("尝试续传", result.stdout)
+
+    def test_batch_distinguishes_verification_warning_and_failure(self):
+        # 在真实封装中制造一秒音画差，另一项使用无效文件。
+        subprocess.run([FFMPEG, "-v", "error", "-i", self.site / "real.mp4",
+                        "-t", "5", "-i", self.site / "real.mp4", "-map", "0:v",
+                        "-map", "1:a", "-c", "copy", self.site / "offset.mp4"],
+                       check=True, timeout=15)
+        (self.site / "broken.mp4").write_bytes(b"not a video")
+        result = subprocess.run(
+            [ROOT / "vdl", self.url + "/offset.mp4", self.url + "/broken.mp4",
+             "--engine", "native", "-o", self.directory], capture_output=True,
+            text=True, timeout=20, env=self.environment())
+        self.check_exit(result, 2)
+        self.assertIn("视频成功 1/2", result.stdout)
+        self.assertIn("校验告警 1", result.stdout)
+        self.assertIn("校验失败 1", result.stdout)
+        self.assertTrue((self.directory / "offset.mp4").exists())
+        self.assertFalse((self.directory / "broken.mp4").exists())
 
     def test_failed_remux_then_resume_reuses_completed_segments(self):
         self.output.write_bytes(b"existing output")
@@ -1225,6 +1643,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         result = self.cli("index.m3u8", "--ffmpeg", broken)
         self.check_exit(result, 1)
         self.assertEqual(self.output.read_bytes(), b"existing output")
+        self.assertIn("已保留 3 个分片", result.stdout)
+        self.assertIn("尝试续传", result.stdout)
         self.server.requests.clear()
         result = self.cli("index.m3u8")
         self.check_exit(result, 0)
@@ -1260,6 +1680,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 os.killpg(first.pid, signal.SIGINT)
                 log, _ = first.communicate(timeout=10)
                 self.assertEqual(first.returncode, 130, log)
+                self.assertIn("已保留 3 个分片", log)
+                self.assertIn("尝试续传", log)
             finally:
                 if first.poll() is None:
                     os.killpg(first.pid, signal.SIGKILL)
@@ -1276,7 +1698,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_direct_resume_when_server_ignores_range(self):
         self.server.direct_mode = "cut"
-        self.check_exit(self.cli("clip.mp4", "-c", "1", "--no-verify"), 1)
+        cut = self.cli("clip.mp4", "-c", "1", "--no-verify")
+        self.check_exit(cut, 1)
+        self.assertIn("直链", cut.stdout)
+        self.assertIn("尝试续传", cut.stdout)
         self.assertFalse(self.output.exists())
         self.server.direct_mode = "ignore"
         self.server.ranges.clear()
@@ -1669,6 +2094,8 @@ print(json.dumps(target))
         os.write(terminal, b"\n")
         transcript = self.read_terminal(terminal)
         self.assertEqual(process.wait(timeout=10), 0, transcript)
+        self.assertRegex(transcript, r"下载中 [0-9.]+(?:Ki|Mi)?B ")
+        self.assertNotIn("vdl-yt-result-", transcript)
         self.assertIn("实际引擎: yt-dlp", transcript)
         self.assertEqual(self.server.requests.count("/yt.html"), metadata_requests)
         outputs = list(target.glob("*.mp4"))
@@ -1690,6 +2117,14 @@ print(json.dumps(target))
             '<html><head><title>Fixture</title></head><body>'
             '<video><source src="/playlist" type="application/x-mpegURL"></video></body></html>'
         )
+        self.config.write_text('{"quality": "720p"}')
+        process, terminal = self.open_terminal("yt.html")
+        preview = self.read_terminal(terminal, "[回车] 开始下载")
+        self.assertIn("yt-dlp", preview)
+        self.assertRegex(preview, r"清晰度\s+720p")
+        os.write(terminal, b"q\n")
+        self.assertEqual(process.wait(timeout=10), 0)
+        self.config.write_text("{}")
         process, terminal = self.open_terminal("yt.html")
         preview = self.read_terminal(terminal, "[回车] 开始下载")
         self.assertIn("yt-dlp", preview)
@@ -1744,9 +2179,13 @@ print(json.dumps(target))
         (self.site / "master.m3u8").write_text("#EXTM3U\n" + lower + higher)
         self.server.reject_native_segment = "/medium1.ts"
 
-        for action in ("equivalent", "cancel", "accept"):
+        shutil.copyfile(self.site / "medium.m3u8", self.site / "renamed.m3u8")
+        for action in ("equivalent", "renamed", "cancel", "accept"):
             with self.subTest(action=action):
                 self.server.browser_master = None if action == "equivalent" else "#EXTM3U\n" + higher
+                if action == "renamed":
+                    self.server.browser_master = "#EXTM3U\n" + lower.replace("medium", "renamed") + higher
+                height = 720 if action in ("equivalent", "renamed") else 1080
                 self.server.browser_requests.clear()
                 work = self.directory / action
                 work.mkdir()
@@ -1768,7 +2207,7 @@ print(json.dumps(target))
                 if action != "equivalent":
                     pending = self.read_terminal(terminal, "[回车] 开始下载", timeout=30)
                     self.assertIn("回落需要重新确认", pending)
-                    self.assertRegex(pending, r"720p[^\r\n]*→ 1080p")
+                    self.assertRegex(pending, rf"720p[^\r\n]*→ {height}p")
                     self.assertFalse(any(path.endswith(".ts") for path in self.server.browser_requests))
                     self.assertEqual(final.read_bytes(), before)
                     self.assertTrue(list(work.rglob("seg_*.ts")))
@@ -1781,7 +2220,6 @@ print(json.dumps(target))
                     self.assertTrue(list(work.rglob("seg_*.ts")))
                     self.assertFalse(any(path.endswith(".ts") for path in self.server.browser_requests))
                 else:
-                    height = 720 if action == "equivalent" else 1080
                     self.assertIn(f"已确认实际清晰度: {height}p", transcript)
                     self.assertIn("实际引擎: browser", transcript)
                     self.assertNotIn("回落需要重新确认", transcript)
@@ -1954,7 +2392,9 @@ def replace(source, target):
 os.replace = replace
 """)
         self.check_exit(result, 1)
-        self.assertIn("simulated publish failure", result.stdout + result.stderr)
+        self.assertIn("磁盘空间不足", result.stdout)
+        self.assertIn("释放空间", result.stdout)
+        self.assertNotIn("未预期的错误", result.stdout)
         self.assertEqual(self.output.read_bytes(), b"existing output")
         self.assertEqual(len(list((self.directory / "video.mp4.parts").rglob("seg_*.ts"))), 3)
 

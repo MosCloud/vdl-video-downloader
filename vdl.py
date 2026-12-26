@@ -50,9 +50,11 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
+from vdl_core import storage
 from vdl_core.batch import normalize_url, read_batch_file, select_batch_lines
 from vdl_core.config import (
-    CONFIG_PATH, DEFAULT_CONCURRENCY, DEFAULT_DOWNLOAD_DIR, config_path, init_config, load_config,
+    CONFIG_PATH, DEFAULT_CONCURRENCY, DEFAULT_DOWNLOAD_DIR, DEFAULT_QUALITY, DEFAULT_VERIFY,
+    VERIFY_LEVELS, config_path, init_config, load_config,
 )
 from vdl_core.discovery import (
     VideoCandidate,
@@ -68,63 +70,14 @@ from vdl_core.metadata import (
     media_filename_stem,
     playback_page_title,
 )
+from vdl_core.results import VideoOutcome, VideoTotals
+from vdl_core.terminal import (
+    ByteProgress, TrackProgress, _C, dbg, elapsed_time, fail, human_size, human_time,
+    info, log, menu, ok, paint, warn,
+)
 from vdl_core.verification import truncated_mdat
 
-__version__ = "1.7.6"
-
-# ---------------------------------------------------------------------------
-# 终端着色 & 日志
-# ---------------------------------------------------------------------------
-
-
-class _C:
-    RESET = "\033[0m"
-    BOLD = "\033[1m"
-    DIM = "\033[2m"
-    RED = "\033[31m"
-    GRN = "\033[32m"
-    YEL = "\033[33m"
-    BLU = "\033[34m"
-    MAG = "\033[35m"
-    CYA = "\033[36m"
-
-
-_USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
-
-
-def paint(text: str, *codes: str) -> str:
-    if not _USE_COLOR or not codes:
-        return text
-    return "".join(codes) + text + _C.RESET
-
-
-_LOG_LOCK = threading.Lock()
-
-
-def log(msg: str) -> None:
-    with _LOG_LOCK:
-        print(msg, flush=True)
-
-
-def info(msg: str) -> None:
-    log(f"{paint('[i]', _C.CYA)} {msg}")
-
-
-def ok(msg: str) -> None:
-    log(f"{paint('[✓]', _C.GRN)} {msg}")
-
-
-def warn(msg: str) -> None:
-    log(f"{paint('[!]', _C.YEL)} {msg}")
-
-
-def fail(msg: str) -> None:
-    log(f"{paint('[✗]', _C.RED)} {msg}")
-
-
-def dbg(msg: str) -> None:
-    if os.environ.get("VDL_DEBUG"):
-        log(f"{paint('[d]', _C.DIM)} {msg}")
+__version__ = "1.10.1"
 
 
 class VDLError(Exception):
@@ -170,23 +123,6 @@ class TransientError(VDLError):
 # ---------------------------------------------------------------------------
 # 通用小工具
 # ---------------------------------------------------------------------------
-
-
-def human_size(n: float) -> str:
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if abs(n) < 1024.0 or unit == "TiB":
-            return f"{n:.1f}{unit}" if unit != "B" else f"{int(n)}B"
-        n /= 1024.0
-    return f"{n:.1f}TiB"
-
-
-def human_time(sec: float) -> str:
-    if sec is None or sec != sec or sec < 0 or sec == float("inf"):
-        return "--:--"
-    sec = int(sec)
-    h, rem = divmod(sec, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
 def sanitize_filename(name: str, max_len: int = 120) -> str:
@@ -242,6 +178,7 @@ def run_cmd(
     argv: list[str],
     timeout: float = 3600,
     stdin_data: bytes | None = None,
+    *, show_stdout: bool = False,
 ) -> tuple[int, str, str]:
     """执行外部命令，返回 (rc, stdout, stderr)。永不因为 rc != 0 抛异常。"""
     dbg(f"exec: {os.path.basename(argv[0])}")
@@ -249,7 +186,7 @@ def run_cmd(
         proc = subprocess.run(
             argv,
             input=stdin_data,
-            stdout=subprocess.PIPE,
+            stdout=None if show_stdout else subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
         )
@@ -257,7 +194,7 @@ def run_cmd(
         raise VDLError(f"找不到可执行文件: {argv[0]}") from exc
     except subprocess.TimeoutExpired as exc:
         raise VDLError(f"命令超时: {argv[0]}") from exc
-    out = proc.stdout.decode("utf-8", "replace")
+    out = (proc.stdout or b"").decode("utf-8", "replace")
     err = proc.stderr.decode("utf-8", "replace")
     return proc.returncode, out, err
 
@@ -1050,31 +987,25 @@ class HttpClient:
                 raise
             except urllib.error.HTTPError as exc:
                 code = exc.code
-                body = b""
-                try:
-                    body = exc.read(300)
-                except Exception:  # noqa: BLE001
-                    pass
-                finally:
-                    exc.close()
+                exc.close()
                 if code in (401, 403, 410):
                     raise ExpiredError(
-                        f"HTTP {code} 鉴权失败（URL 可能已过期或需要更新 Cookie）: {url[:160]}"
+                        f"HTTP {code} 鉴权失败（URL 可能已过期或需要更新 Cookie）: {preview_address(url)[:160]}"
                     ) from exc
                 if code == 404:
-                    raise TransientError(f"HTTP 404: {url[:160]}") from exc
+                    raise TransientError(f"HTTP 404: {preview_address(url)[:160]}") from exc
                 if code in (429, 500, 502, 503, 504, 522, 524):
-                    last_exc = TransientError(f"HTTP {code}: {url[:160]}")
+                    last_exc = TransientError(f"HTTP {code}: {preview_address(url)[:160]}")
                 else:
-                    raise VDLError(f"HTTP {code} 请求失败: {url[:160]} {body!r}") from exc
+                    raise VDLError(f"HTTP {code} 请求失败: {preview_address(url)[:160]}") from exc
             except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError,
                     http.client.IncompleteRead) as exc:
-                last_exc = TransientError(f"网络错误 {exc}: {url[:160]}")
+                last_exc = TransientError(f"网络错误 {exc}: {preview_address(url)[:160]}")
             if attempt + 1 < retries:
                 backoff = min(8.0, 0.8 * (2 ** attempt)) * (0.7 + random.random() * 0.6)
-                dbg(f"重试 {attempt + 1}/{retries} {backoff:.1f}s 后: {url[:120]} ({last_exc})")
+                dbg(f"重试 {attempt + 1}/{retries} {backoff:.1f}s 后: {preview_address(url)[:120]} ({last_exc})")
                 time.sleep(backoff)
-        raise last_exc or VDLError(f"请求失败: {url[:160]}")
+        raise last_exc or VDLError(f"请求失败: {preview_address(url)[:160]}")
 
     def _note_download(self, n: int) -> None:
         with self._stats_lock:
@@ -1137,20 +1068,20 @@ class HttpClient:
                     exc.close()
                 if code in (401, 403, 410):
                     raise ExpiredError(
-                        f"HTTP {code} 鉴权失败（URL 可能已过期或需要更新 Cookie）: {url[:160]}"
+                        f"HTTP {code} 鉴权失败（URL 可能已过期或需要更新 Cookie）: {preview_address(url)[:160]}"
                     ) from exc
                 if code in (429, 500, 502, 503, 504, 522, 524):
-                    last_exc = TransientError(f"HTTP {code}: {url[:160]}")
+                    last_exc = TransientError(f"HTTP {code}: {preview_address(url)[:160]}")
                 else:
-                    raise VDLError(f"HTTP {code} 请求失败: {url[:160]}") from exc
+                    raise VDLError(f"HTTP {code} 请求失败: {preview_address(url)[:160]}") from exc
             except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError,
                     http.client.IncompleteRead) as exc:
-                last_exc = TransientError(f"网络错误 {exc}: {url[:160]}")
+                last_exc = TransientError(f"网络错误 {exc}: {preview_address(url)[:160]}")
             if attempt + 1 < self.retries:
                 backoff = min(8.0, 0.8 * (2 ** attempt)) * (0.7 + random.random() * 0.6)
-                dbg(f"重试 {attempt + 1}/{self.retries} {backoff:.1f}s 后: {url[:120]} ({last_exc})")
+                dbg(f"重试 {attempt + 1}/{self.retries} {backoff:.1f}s 后: {preview_address(url)[:120]} ({last_exc})")
                 time.sleep(backoff)
-        raise last_exc or VDLError(f"请求失败: {url[:160]}")
+        raise last_exc or VDLError(f"请求失败: {preview_address(url)[:160]}")
 
 
 # ---------------------------------------------------------------------------
@@ -1196,7 +1127,7 @@ class Variant:
             bits.append(f"{self.bandwidth / 1000:.0f}kbps")
         if self.codecs:
             bits.append(self.codecs)
-        return " ".join(bits) or self.url[-40:]
+        return " ".join(bits) or preview_address(self.url)[-40:]
 
 
 @dataclasses.dataclass
@@ -1890,6 +1821,7 @@ class ExternalFormat:
     bandwidth: int
     protocol: str
     total: int | None
+    estimated: bool = False
 
     @property
     def selector(self) -> str:
@@ -2002,6 +1934,7 @@ class DownloadRequest:
     concurrency: int | None = None
     rate_limit: float | None = None
     require_audio: bool = False
+    quality: str | None = None
 
     def same_selection(self, plan: DownloadPlan) -> bool:
         selected = self.plan
@@ -2068,9 +2001,30 @@ def candidate_indexes(selection: int | tuple[int | range, ...], count: int) -> t
     return tuple(indexes)
 
 
+def candidate_duration(video: VideoCandidate) -> float:
+    if re.fullmatch(r"\d{1,3}(?::[0-5]\d){1,2}", video.duration):
+        seconds = 0
+        for part in video.duration.split(":"):
+            seconds = seconds * 60 + int(part)
+        return seconds
+    duration = _float(video.duration) or parse_iso8601_duration(video.duration)
+    return duration if duration > 0 and math.isfinite(duration) else 0
+
+
+def candidate_label(video: VideoCandidate) -> str:
+    parts = [video.title or preview_address(video.url)]
+    if duration := candidate_duration(video):
+        parts.append(human_time(duration))
+    if video.height:
+        parts.append(f"{video.height}p")
+    if video.size:
+        parts.append(human_size(video.size))
+    return " · ".join(parts)
+
+
 def describe_candidates(candidates: tuple[VideoCandidate, ...]) -> None:
     for index, video in enumerate(candidates, 1):
-        info(f"  #{index} {video.url}")
+        info(f"  #{index} {candidate_label(video)}")
 
 
 def resolve_video(client, video: VideoCandidate, quality: str, *, want_info=False,
@@ -2132,9 +2086,9 @@ def build_plan(
                 raise
             except VDLError as exc:
                 warn(f"候选 #{pos}/{len(candidates)} 不可用: {exc}")
-                errors.append(f"#{pos} {video.url} -> {exc}")
+                errors.append(f"#{pos} {candidate_label(video)} -> {exc}")
                 continue
-            note = f"来源页面: {url}，候选 #{pos}"
+            note = f"来源页面: {preview_address(url)}，候选 #{pos}"
             return dataclasses.replace(
                 result, candidates=candidates, candidate_index=pos,
                 note=" | ".join(part for part in (result.note, note) if part),
@@ -2294,7 +2248,7 @@ def _hls_report(pl: MediaPlaylist) -> str:
             f"分片数    : {len(pl.segments)}",
             f"总时长    : {human_time(pl.total_duration)}",
             f"目标分片长: {pl.target_duration:.1f}s",
-            f"初始化段  : {pl.init_url or '无（TS 流）'}",
+            f"初始化段  : {preview_address(pl.init_url) if pl.init_url else '无（TS 流）'}",
             f"加密分片  : {enc} / {len(pl.segments)}",
         ]
     )
@@ -2330,7 +2284,7 @@ class KeyCache:
             return hit
         data = self._client.get(uri)
         if len(data) < 16:
-            raise VDLError(f"密钥长度不足 16 字节（{len(data)}）: {uri[:120]}")
+            raise VDLError(f"密钥长度不足 16 字节（{len(data)}）: {preview_address(uri)[:120]}")
         key = data[:16]
         with self._lock:
             self._cache[uri] = key
@@ -2338,112 +2292,6 @@ class KeyCache:
         return key
 
 
-class ByteProgress:
-    """按字节推进的进度条（直链多连接下载用）。"""
-
-    SLOW_KIB = 200        # 低于这个速度就提示（KiB/s）
-    SLOW_AFTER = 8.0      # 至少跑这么久再判断，避免误报启动阶段的爬坡
-
-    def __init__(self, label: str, total: int | None, quiet: bool = False):
-        self.label = label
-        self.total = total
-        self.quiet = quiet
-        self.nbytes = 0
-        self.t0 = time.monotonic()
-        self.last = 0.0
-        self.lock = threading.Lock()
-        self.width = 0
-        self.hinted = False
-
-    def advance(self, n: int) -> None:
-        with self.lock:
-            self.nbytes += n
-        self.render()
-
-    def render(self, force: bool = False) -> None:
-        if self.quiet:
-            return
-        now = time.monotonic()
-        if not force and now - self.last < 0.12:
-            return
-        self.last = now
-        elapsed = max(0.001, now - self.t0)
-        speed = self.nbytes / elapsed
-        line = f"  {self.label:<6} {human_size(self.nbytes):>9}"
-        if self.total:
-            pct = min(100.0, self.nbytes / self.total * 100.0)
-            line += f"/{human_size(self.total)}  {pct:5.1f}%"
-        line += f"  {human_size(speed):>9}/s"
-        pad = max(0, self.width - len(line))
-        self.width = max(self.width, len(line))
-        sys.stdout.write("\r" + line + " " * pad)
-        sys.stdout.flush()
-        if not self.hinted and elapsed >= self.SLOW_AFTER and speed < self.SLOW_KIB * 1024:
-            self.hinted = True
-            sys.stdout.write("\n")
-            warn(
-                f"速度偏低（{human_size(speed)}/s）：该 CDN 可能按单连接限速或当前节点拥塞。"
-                "可以试 -c 16 提高并发、或 --proxy auto 走系统代理"
-            )
-
-    def finish(self) -> None:
-        self.render(force=True)
-        if not self.quiet:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-            elapsed = max(0.001, time.monotonic() - self.t0)
-            info(
-                f"{self.label} 平均 {human_size(self.nbytes / elapsed)}/s，"
-                f"用时 {human_time(elapsed)}"
-            )
-
-
-class TrackProgress:
-    def __init__(self, label: str, total: int, quiet: bool = False):
-        self.label = label
-        self.total = max(1, total)
-        self.quiet = quiet
-        self.done = 0
-        self.nbytes = 0
-        self.t0 = time.monotonic()
-        self.last = 0.0
-        self.lock = threading.Lock()
-        self.width = 0
-
-    def tick(self, nbytes: int) -> None:
-        with self.lock:
-            self.done += 1
-            self.nbytes += nbytes
-        self.render()
-
-    def render(self, force: bool = False) -> None:
-        if self.quiet:
-            return
-        now = time.monotonic()
-        if not force and now - self.last < 0.12:
-            return
-        self.last = now
-        elapsed = max(0.001, now - self.t0)
-        speed = self.nbytes / elapsed
-        pct = self.done / self.total * 100.0
-        eta = (self.total - self.done) * (elapsed / self.done) if self.done else 0.0
-        line = (
-            f"  {self.label:<5} {self.done:>5}/{self.total}  {pct:5.1f}%  "
-            f"{human_size(speed):>9}/s  ETA {human_time(eta)}"
-        )
-        pad = max(0, self.width - len(line))
-        self.width = max(self.width, len(line))
-        sys.stdout.write("\r" + line + " " * pad)
-        sys.stdout.flush()
-
-    def finish(self) -> None:
-        self.render(force=True)
-        if not self.quiet:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-
-
-_DIRECT_CHUNK_MIN = 4 * 1024 * 1024      # 直链分块最小 4MB
 _DIRECT_PARALLEL_MIN = 8 * 1024 * 1024   # 小于 8MB 不值得开多连接
 
 
@@ -2682,9 +2530,14 @@ class Downloader:
                     reused += not fetched
                 except Exception as exc:  # noqa: BLE001
                     failures.append((i, exc))
-                    if (can_refresh and isinstance(exc, ExpiredError)) or len(failures) > self.max_failures:
+                    disk_error = isinstance(exc, OSError) and storage.write_failure(exc)
+                    refresh = can_refresh and isinstance(exc, ExpiredError)
+                    if disk_error or refresh or len(failures) > self.max_failures:
                         for remaining in pending:
                             remaining.cancel()
+                        if disk_error:
+                            prog.finish()
+                            raise
                         break
         prog.finish()
         if reused:
@@ -2694,7 +2547,7 @@ class Downloader:
                 expired = next((exc for _, exc in failures if isinstance(exc, ExpiredError)), None)
                 if expired is not None:
                     raise expired
-            detail = ", ".join(f"#{i}({type(e).__name__})" for i, e in failures[:10])
+            detail = ", ".join(f"#{i + 1}({segment_failure_reason(e)})" for i, e in failures[:10])
             msg = f"轨道 {track.label} 有 {len(failures)} 个分片失败: {detail}"
             if not self.allow_partial:
                 raise VDLError(msg + "；可加 --allow-partial 保留不完整结果")
@@ -2751,11 +2604,7 @@ class Downloader:
         self, url: str, out_path: str, source: DirectSource, resume: bool
     ) -> None:
         total = source.total
-        part_len = max(_DIRECT_CHUNK_MIN, math.ceil(total / 64))
-        parts = [
-            (start, min(total, start + part_len) - 1, f"{out_path}.part.{idx}")
-            for idx, start in enumerate(range(0, total, part_len))
-        ]
+        parts = storage.direct_parts(out_path, total)
         prog = ByteProgress("direct", total, self.quiet)
 
         def fetch_part(start: int, end: int, path: str) -> None:
@@ -2767,7 +2616,7 @@ class Downloader:
                 # 即使这次 Range 请求失败，也不要留下上一次任务的内容。
                 with open(path, "wb"):
                     pass
-            prog.advance(have)
+            prog.advance(have, reused=True)
             for attempt in range(5):
                 if have == need:
                     return
@@ -2803,6 +2652,8 @@ class Downloader:
         prog.finish()
 
         # 合并的中间文件单独命名，以免中断时与流式下载的断点混用。
+        if not self.quiet:
+            info("合并直链分块…")
         merged = out_path + ".merged"
         concat_files([path for _, _, path in parts], merged)
         if os.path.getsize(merged) != total:
@@ -2838,11 +2689,21 @@ class Downloader:
                 raise VDLError(f"直链返回了意外状态：HTTP {resp.status}")
             self._check_representation(source, resp)
 
+            if source.total is None and total is not None:
+                # 探测时长度未知，实际响应头有时会提供完整长度。
+                space = storage.directory_space(os.path.dirname(out_path))
+                check_space(space, "下载目录", max(0, total - storage.file_size(tmp)))
             written = have
             prog = ByteProgress("direct", total, self.quiet)
-            prog.nbytes = have
+            prog.advance(have, reused=True)
             with open(tmp, "ab" if have else "wb") as fh:
-                while chunk := resp.read(256 * 1024):
+                while True:
+                    try:
+                        chunk = resp.read(256 * 1024)
+                    except (TimeoutError, ConnectionError, http.client.IncompleteRead) as exc:
+                        raise TransientError("直链连接中断，请检查网络后重试") from exc
+                    if not chunk:
+                        break
                     if total is not None and written + len(chunk) > total:
                         raise VDLError("直链返回了超出声明长度的数据")
                     fh.write(chunk)
@@ -2886,6 +2747,8 @@ def remux(ffmpeg: str, inputs: list[str], out_path: str) -> None:
     last_err = ""
     for cmd in attempts:
         rc, _out, err = run_cmd(cmd, timeout=3600)
+        if storage.reports_disk_full(err):
+            raise OutputError(storage.DISK_FULL)
         if rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             return
         last_err = err.strip()
@@ -2975,6 +2838,17 @@ class VerifyResult:
     checks: list[Check] = dataclasses.field(default_factory=list)
     probe: MediaProbe | None = None
     degraded: bool = False
+    level: str = "full"
+
+    @property
+    def status(self) -> str:
+        if self.failed:
+            return "校验失败"
+        if self.degraded:
+            return "校验降级"
+        if self.warned:
+            return "校验告警"
+        return {"quick": "快速校验通过", "deep": "深度校验通过"}.get(self.level, "校验通过")
 
     def add(self, name: str, status: str, detail: str = "") -> None:
         self.checks.append(Check(name, status, detail))
@@ -2991,9 +2865,21 @@ class VerifyResult:
     def passed(self) -> int:
         return sum(1 for c in self.checks if c.status == "ok")
 
-    def render(self) -> str:
+    def render(self, *, compact: bool = False) -> str:
         lines = []
+        if compact and self.passed:
+            passed = [f"{self.passed} 项通过"]
+            for check in self.checks:
+                if check.status != "ok":
+                    continue
+                if check.name in ("轨道齐全", "分片完整"):
+                    passed.append(check.name if sys.stdout.isatty() else f"{check.name} {check.detail}")
+                elif check.name == "解码完整性":
+                    passed.append(check.detail.split("，")[0] if sys.stdout.isatty() else check.detail)
+            lines.append("  " + paint(_MARK["ok"], _C.GRN) + " " + " · ".join(passed))
         for c in self.checks:
+            if compact and c.status == "ok":
+                continue
             mark = _MARK.get(c.status, "?")
             color = {
                 "ok": _C.GRN, "warn": _C.YEL, "fail": _C.RED, "skip": _C.DIM
@@ -3014,7 +2900,7 @@ def verify_output(
     seg_stats: dict[str, tuple[int, int]] | None = None,
     tmpdir: str | None = None,
 ) -> VerifyResult:
-    res = VerifyResult(path)
+    res = VerifyResult(path, level=level)
 
     # 1. 文件存在且非空
     if not os.path.exists(path):
@@ -3260,29 +3146,30 @@ def run_ytdlp(
             "未找到 yt-dlp。安装方式: pip install yt-dlp（或 brew install yt-dlp）"
         )
     cmd = base + ["--no-playlist", "--no-warnings"]
+    show_progress = not (metadata_only or info_only) and sys.stdout.isatty()
     if metadata_only or metadata is not None:
         cmd += ["--ignore-config", "--no-check-formats"]
+    # 元数据预览与非交互下载采用同一档位规则，用户确认的具体格式优先。
+    fmt = "bv*+ba/b"
+    if selected_format is not None:
+        fmt = selected_format.selector
+    elif quality == "worst":
+        fmt = "wv*+wa/w"
+    elif h := quality_limit(quality):
+        fmt = f"bv*[height<={h}]+ba/b[height<={h}]"
     if metadata_only:
-        cmd += ["--skip-download", "--dump-single-json", "--playlist-items", "1", "-f", "bv*+ba/b"]
+        cmd += ["--skip-download", "--dump-single-json", "--playlist-items", "1", "-f", fmt]
     elif info_only:
         cmd += ["-F"]
     else:
-        fmt = "bv*+ba/b"
-        if quality == "worst":
-            fmt = "wv*+wa/w"
-        else:
-            h = quality_limit(quality)
-            if h > 0:
-                fmt = f"bv*[height<={h}]+ba/b[height<={h}]"
-        if selected_format is not None:
-            fmt = selected_format.selector
         cmd += [
-            "--no-progress", "--newline", "--no-simulate",
+            "--no-simulate",
             "-N", str(max(1, concurrency)),
             "-f", fmt, "--merge-output-format", "mp4",
             "-o", os.path.join(workdir.replace("%", "%%"), "media.%(ext)s"),
-            "--print", "after_move:%(filepath)j",
         ]
+        if not show_progress:
+            cmd += ["--no-progress", "--newline", "--print", "after_move:%(filepath)j"]
     if referer:
         cmd += ["--referer", referer]
     if ua:
@@ -3291,6 +3178,14 @@ def run_ytdlp(
         if hh.partition(":")[0].strip().lower() != "cookie":
             cmd += ["--add-header", hh]
     with ExitStack() as stack:
+        if show_progress:
+            # 外部引擎按轨计数。只显示已收字节与速度，不把单轨百分比当作总进度。
+            folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="vdl-yt-result-"))
+            report = os.path.join(folder, "paths")
+            cmd += ["--quiet", "--progress", "--progress-delta", "0.25",
+                    "--progress-template",
+                    "download:下载中 %(progress.downloaded_bytes,progress.total_bytes)#.1DB  %(progress.speed|—)#.1DB/s",
+                    "--print-to-file", "after_move:%(filepath)j", report.replace("%", "%%")]
         if cookie_file:
             # yt-dlp 会回写 Cookie 文件，始终给它一份临时副本。
             local = stack.enter_context(tempfile.TemporaryDirectory(prefix="vdl-cookies-"))
@@ -3306,8 +3201,13 @@ def run_ytdlp(
             cmd += ["--load-info-json", record]
         else:
             cmd += ["--", url]
-        rc, out, err = run_cmd(cmd, timeout=120 if metadata_only else 7200)
+        rc, out, err = run_cmd(cmd, timeout=120 if metadata_only else 7200, show_stdout=show_progress)
+        if show_progress and rc == 0 and os.path.isfile(report):
+            with open(report, encoding="utf-8") as stream:
+                out = stream.read()
     if rc != 0:
+        if storage.reports_disk_full(err or out):
+            raise OutputError(storage.DISK_FULL)
         action = "解析" if metadata_only else "列出格式" if info_only else "下载"
         raise VDLError(
             f"yt-dlp {action}失败（退出码 {rc}）:\n  "
@@ -3707,7 +3607,7 @@ class BrowserClient:
                 )
             except Exception:  # noqa: BLE001
                 pass
-            info(f"浏览器引擎：打开播放页 {self.page_url[:110]}")
+            info(f"浏览器引擎：打开播放页 {preview_address(self.page_url)[:110]}")
             try:
                 self._page.goto(
                     self.page_url,
@@ -3815,7 +3715,7 @@ class BrowserClient:
     def _raise_status(url: str, status: int, headers, data: bytes) -> None:
         if status in (401, 403, 410):
             raise ExpiredError(
-                f"HTTP {status} 鉴权失败（URL 可能已过期或需要更新 Cookie）: {url[:160]}"
+                f"HTTP {status} 鉴权失败（URL 可能已过期或需要更新 Cookie）: {preview_address(url)[:160]}"
             )
         raise urllib.error.HTTPError(
             url, status or 599, f"HTTP {status}", _CaseDict(headers), io.BytesIO(data[:300])
@@ -3831,7 +3731,7 @@ class BrowserClient:
 
     def get(self, url, headers=None, retries=None, method="GET") -> bytes:
         if method == "GET" and self._same_page(url) and self._page_html:
-            dbg(f"使用已加载页面 DOM（跳过重复请求）: {url[:100]}")
+            dbg(f"使用已加载页面 DOM（跳过重复请求）: {preview_address(url)[:100]}")
             return self._page_html.encode("utf-8", "replace")
         return self.get_response(url, headers, retries, method).body
 
@@ -3854,7 +3754,7 @@ class BrowserClient:
 
     def peek(self, url: str, limit: int = 65536) -> bytes:
         if self._same_page(url) and self._page_html:
-            dbg(f"使用已加载页面 DOM 做嗅探: {url[:100]}")
+            dbg(f"使用已加载页面 DOM 做嗅探: {preview_address(url)[:100]}")
             return self._page_html.encode("utf-8", "replace")[:limit]
         with self.open_stream(url, {"Range": f"bytes=0-{max(0, limit - 1)}"}) as response:
             return response.read(limit)
@@ -3920,6 +3820,25 @@ def make_client(args, url: str | None = None) -> HttpClient:
     )
 
 
+def report_video_totals(totals: VideoTotals, unknown: int, elapsed: float) -> None:
+    overview = []
+    if totals.count:
+        overview.append(f"视频成功 {totals.succeeded}/{totals.count}")
+        if totals.count > totals.succeeded:
+            overview.append(f"失败 {totals.count - totals.succeeded}")
+    if unknown:
+        overview.append(f"{unknown} 个地址的视频数未知")
+    overview.extend(f"{scope} {n}" for scope, n in totals.saved.items())
+    info(" · ".join(overview))
+    details = [f"{state} {n}" for state, n in totals.checks.items()]
+    if totals.saved:
+        details.append("总大小未知" if totals.size is None else f"共 {human_size(totals.size)}")
+    details.append(f"用时 {elapsed_time(elapsed)}")
+    info(" · ".join(details))
+    if len(totals.folders) == 1:
+        info(f"保存位置: {next(iter(totals.folders))}")
+
+
 def print_summary(path: str, probe: MediaProbe | None, verdict: VerifyResult | None) -> None:
     if probe is None:
         return
@@ -3954,21 +3873,40 @@ class DownloadResult:
     probe: MediaProbe | None = None
     message: str = ""
     failed_candidates: tuple[int, ...] = ()
+    videos: tuple[VideoOutcome, ...] = ()
 
-    def report(self) -> None:
-        info(f"实际引擎: {self.engine}，任务: {self.scope}")
-        if self.scope not in ("查询", "批量"):
-            info(f"本次成品: {self.path or '未发布'}")
-            if self.verdict is None:
-                info("校验范围: 下载后完整性校验已跳过")
-            else:
-                done = [check.name for check in self.verdict.checks if check.status != "skip"]
-                skipped = [check.name for check in self.verdict.checks if check.status == "skip"]
-                info(f"校验范围: 已执行 {'、'.join(done) or '无'}，已跳过 {'、'.join(skipped) or '无'}")
-            if self.path:
-                print_summary(self.path, self.probe, self.verdict)
+    def outcome(self) -> VideoOutcome:
+        status = ""
+        if self.path:
+            status = self.verdict.status if self.verdict else "未校验"
+        elif self.verdict and self.verdict.failed:
+            status = self.verdict.status
+        return VideoOutcome(self.exit_code == 0, self.path, self.scope, status)
+
+    def report(self, elapsed: float | None = None) -> None:
+        if self.scope != "批量":
+            details = [f"实际引擎: {self.engine}", f"任务: {self.scope}"]
+            if self.path and self.probe:
+                video = self.probe.first("video")
+                if video and video.height:
+                    details.append(f"{video.height}p")
+                if self.probe.duration:
+                    details.append(human_time(self.probe.duration))
+                details.append(human_size(self.probe.size))
+            elif self.path:
+                try:
+                    details.append(human_size(os.path.getsize(self.path)))
+                except OSError:
+                    pass
+            if elapsed is not None and self.scope != "查询":
+                details.append(f"用时 {elapsed_time(elapsed)}")
+            info(" · ".join(details))
         if self.message:
-            (fail if self.exit_code else ok)(self.message)
+            render = fail if self.exit_code else ok
+            if not self.exit_code and self.path and (
+                    self.verdict is None or self.verdict.degraded or self.verdict.warned):
+                render = warn
+            render(self.message)
 
 
 @contextmanager
@@ -3994,15 +3932,122 @@ def lock_output(path: str):
         yield
 
 
+@contextmanager
+def writing_output(path: str):
+    """锁定确认后的目标，将本地写入错误与可换引擎重试的传输错误区分开。"""
+    try:
+        if os.path.isdir(path):
+            raise OutputError(f"保存位置已被目录占用，请更换文件名：{path}")
+        with lock_output(path):
+            yield
+    except OSError as exc:
+        message = storage.write_failure(exc)
+        if message:
+            raise OutputError(message) from exc
+        raise
+
+
+def download_size(plan: DownloadPlan) -> tuple[int | None, bool]:
+    """返回选中媒体的字节数及是否为估算，不为展示额外请求元数据。"""
+    video = plan.selected_video
+    if plan.direct_source:
+        return plan.direct_source.total, False
+    if isinstance(video, ExternalFormat):
+        return video.total, video.estimated
+    if plan.kind == "hls" and plan.tracks:
+        track = plan.tracks[0]
+        if (not track.init_url or track.init_byterange) and all(s.byterange for s in track.segments):
+            total = track.init_byterange[1] if track.init_byterange else 0
+            total += sum(s.byterange[1] for s in track.segments)
+            # 加密分片去掉填充后落盘量会变化。
+            return total, any(s.key is not None for s in track.segments)
+
+    if plan.kind == "dash" and plan.discovered:
+        audio = _pick_dash_audio(plan.discovered.dash_tracks)
+        rates = [(audio if t.kind == "audio" else video, t.duration) for t in plan.tracks]
+    else:
+        rates = [(video, plan.duration)]
+    if not rates or any(not v or v.bandwidth <= 0 or d <= 0 or not math.isfinite(d) for v, d in rates):
+        return None, False
+    size = sum(v.bandwidth * d for v, d in rates) / 8
+    return (round(size), True) if math.isfinite(size) else (None, False)
+
+
+def preview_size(plan: DownloadPlan) -> str:
+    size, estimated = download_size(plan)
+    if size is None:
+        # 页面标注只用于辨认，不能据此拒绝下载。
+        if plan.candidates and (declared := plan.candidates[plan.candidate_index - 1].size):
+            return f"约 {human_size(declared)}（页面标注）"
+        return "未知"
+    return ("约 " if estimated else "") + human_size(size)
+
+
+def check_space(space: storage.Space, label: str, required: int, peak: int = 0) -> None:
+    if space.free is None:
+        return
+    if required > space.free:
+        raise OutputError(f"{label}空间不足，至少还缺 {human_size(required - space.free)}"
+                          f"（可用 {human_size(space.free)}），请释放空间或更换目录后重试")
+    if peak > space.free:
+        warn(f"{label}空间可能不足，预计还需约 {human_size(peak)}，可用 {human_size(space.free)}")
+
+
+def merge_peak(plan: DownloadPlan, out_path: str, size: int) -> int:
+    # 单轨 TS 拼接后直接改名，其余格式还需容纳封装文件，体积只能估算。
+    plain_ts = len(plan.tracks) == 1 and plan.tracks[0].ext == "ts" and out_path.lower().endswith(".ts")
+    return size if plain_ts else 2 * size
+
+
+def check_download_space(out_path: str, plan: DownloadPlan, workdir: str, args,
+                         direct: DirectSource | None) -> None:
+    output = storage.directory_space(os.path.dirname(out_path))
+    parts = storage.directory_space(workdir)
+    if direct:
+        if direct.total:
+            parallel = direct.can_parallel and args.concurrency > 1
+            needed = storage.direct_required(
+                os.path.join(workdir, "media"), direct.total, parallel=parallel,
+                resume=not args.no_resume and direct.etag is not None,
+            )
+            check_space(parts, "分块下载与拼接目录" if parallel else "下载目录", needed)
+        return
+
+    size, estimated = download_size(plan)
+    if not size:
+        return
+    same_device = parts.device == output.device
+    peak = merge_peak(plan, out_path, size)
+    # 仅当断点可能影响判断时统计本任务已占空间，能否复用仍由下载器核验。
+    cached = 0
+    part_peak = size + (peak if same_device else 0)
+    if parts.free is not None and parts.free < part_peak and os.path.isdir(workdir):
+        cached = sum(storage.file_size(path) for track in plan.tracks
+                     for path in track_files(workdir, track)
+                     if args.no_resume or os.path.isfile(path + ".vdl"))
+    remaining = max(0, size - cached)
+    if same_device:
+        required = size + remaining
+        check_space(output, "下载与合并目录", 0 if estimated else required, peak + remaining)
+    else:
+        check_space(parts, "分片目录", 0 if estimated else remaining, remaining)
+        check_space(output, "合并目录", 0 if estimated else size, peak)
+
+
 _JOB_MARKER = ".vdl-job"
 
 
-def part_files(workdir: str, track: TrackJob) -> list[str]:
+def track_files(workdir: str, track: TrackJob) -> list[str]:
     folder = os.path.join(workdir, track.label or track.kind)
     files = [segment_path(folder, seg) for seg in track.segments]
     if track.init_url:
         files.append(os.path.join(folder, f"init.{track.ext}"))
-    return [path + suffix for path in files for suffix in ("", ".part", ".vdl", ".vdl.part")]
+    return files
+
+
+def part_files(workdir: str, track: TrackJob) -> list[str]:
+    return [path + suffix for path in track_files(workdir, track)
+            for suffix in ("", ".part", ".vdl", ".vdl.part")]
 
 
 _DIRECT_TEMP = re.compile(r"media(?:\.merged|\.part(?:\.\d+)?)?")
@@ -4031,7 +4076,6 @@ def get_workdir(out_path: str, plan: DownloadPlan, args, direct: DirectSource | 
     key = hashlib.sha256(identity.encode()).hexdigest()
     custom = args.workdir if direct is None else None
     parent = os.path.abspath(custom) if custom else os.path.dirname(out_path)
-    os.makedirs(parent, exist_ok=True)
     suffix = 0
     while True:
         if suffix == 0 and not custom:
@@ -4040,20 +4084,24 @@ def get_workdir(out_path: str, plan: DownloadPlan, args, direct: DirectSource | 
             index = f"-{suffix}" if suffix else ""
             path = os.path.join(parent, f".vdl-{key[:24]}{index}.parts")
         marker = os.path.join(path, _JOB_MARKER)
-        try:
-            os.mkdir(path, mode=0o700)
-        except FileExistsError:
-            if not os.path.islink(path) and not os.path.islink(marker) and os.path.isfile(marker):
-                with open(marker, encoding="ascii", errors="replace") as current:
-                    matches = current.read(65).strip() == key
-                if matches and cache_paths_are_safe(path, plan, direct):
-                    return path
-            warn(f"已有目录的分片归属无法确认，已保留：{path}")
-            suffix += 1
-        else:
-            with open(marker, "x", encoding="ascii") as new:
-                new.write(key)
-            return path
+        existing = os.path.lexists(path)
+        if not existing:
+            break
+        if not os.path.islink(path) and not os.path.islink(marker) and os.path.isfile(marker):
+            with open(marker, encoding="ascii", errors="replace") as current:
+                matches = current.read(65).strip() == key
+            if matches and cache_paths_are_safe(path, plan, direct):
+                break
+        warn(f"已有目录的分片归属无法确认，已保留：{path}")
+        suffix += 1
+
+    check_download_space(out_path, plan, path, args, direct)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    if not existing:
+        os.makedirs(path, mode=0o700)
+        with open(marker, "x", encoding="ascii") as new:
+            new.write(key)
+    return path
 
 
 def cache_paths_are_safe(workdir: str, plan: DownloadPlan, direct: DirectSource | None) -> bool:
@@ -4128,11 +4176,11 @@ def finish_output(
         warn("本次产物未校验（--no-verify）")
         probe = None
     else:
-        info(f"校验中（级别 {args.verify}）…")
+        decode = " · 全量解码" if ffmpeg and args.verify != "quick" else ""
+        info(f"校验中 · {args.verify}{decode}…")
         verdict = verify_output(candidate, plan, ffmpeg, ffprobe, args.verify, seg_stats)
         probe = verdict.probe
-        print()
-        print(verdict.render())
+        log(verdict.render(compact=not os.environ.get("VDL_DEBUG")))
 
     expected = selected_height(plan.selected_video) if plan is not None else 0
     limit = quality_limit(getattr(args, "quality", "best"))
@@ -4187,21 +4235,66 @@ def finish_output(
     else:
         os.replace(candidate, out_path)
 
-    if unverified:
-        message = f"已保存（校验未完整执行）：{path}"
-    elif sample:
-        message = f"样本已保存：{path}"
+    if unverified or sample:
+        saved = "样本已保存" if sample else "已保存"
+        check = verdict.status if verdict else "未校验"
+        message = f"{saved}（{check}）：{path}"
     elif verdict.warned:
         message = f"下载完成（有校验告警）：{path}"
     else:
-        message = f"下载完成，校验通过：{path}"
+        message = f"下载完成，{verdict.status}：{path}"
     return DownloadResult(0, engine, scope, path, verdict, probe, message)
+
+
+def segment_failure_reason(error: Exception) -> str:
+    """只显示错误类别或 HTTP 状态，不复制地址及服务端响应。"""
+    if isinstance(error, ExpiredError):
+        return "链接已过期或需要登录"
+    status = re.search(r"\bHTTP \d{3}\b", str(error))
+    if status:
+        return status.group()
+    if isinstance(error, (TransientError, TimeoutError, ConnectionError)):
+        return "网络或来源暂时不可用"
+    return "无法获取分片"
+
+
+def report_recovery(workdir: str, plan: DownloadPlan, args, *,
+                    source: DirectSource | None = None, result: DownloadResult | None = None) -> None:
+    """失败后按当前任务的文件说明恢复条件。只观察，不改变重试或清理范围。"""
+    try:
+        if source is None:
+            files = (segment_path(os.path.join(workdir, tr.label or tr.kind), seg)
+                     for tr in plan.tracks for seg in tr.segments)
+            count = sum(os.path.isfile(p) and os.path.getsize(p) > 0 for p in files)
+            retained = f"{count} 个分片" if count else ""
+        else:
+            with os.scandir(workdir) as entries:
+                size = sum(e.stat().st_size for e in entries if _DIRECT_TEMP.fullmatch(e.name)
+                           and e.is_file(follow_symlinks=False))
+            retained = f"直链临时数据 {human_size(size)}" if size else ""
+    except OSError:
+        warn(f"无法确认临时文件状态，请检查 {workdir}")
+        return
+
+    if not retained:
+        warn("没有可用的断点数据，解决问题后请重新下载此项")
+        return
+    warn(f"已保留 {retained}：{workdir}")
+    if result and result.scope != "缺段":
+        if result.verdict and result.verdict.failed:
+            warn("请先核对来源和校验失败项。若需重新获取，使用 --no-resume 跳过旧断点")
+        return
+    if source and not source.etag:
+        warn("来源缺少稳定的文件标识，重试将重新下载")
+    elif args.no_resume:
+        warn("当前已禁用续传。移除 --no-resume 后可尝试续传")
+    else:
+        warn("按原选项和保存位置重试此项可尝试续传，只复用能核实的内容")
 
 
 def process_segments(args, ffmpeg, ffprobe, client, plan, out_path, engine) -> DownloadResult:
     parent = os.path.dirname(out_path)
-    os.makedirs(parent, exist_ok=True)
-    with lock_output(out_path):
+    with writing_output(out_path):
         workdir = get_workdir(out_path, plan, args)
         dl = Downloader(
             client, workdir, concurrency=args.concurrency, resume=not args.no_resume,
@@ -4212,10 +4305,15 @@ def process_segments(args, ffmpeg, ffprobe, client, plan, out_path, engine) -> D
             seg_stats = {}
             for tr in plan.tracks:
                 label = tr.label or tr.kind
-                info(f"下载轨道 [{tr.kind}] {len(tr.segments)} 段，时长 {human_time(tr.duration)}")
+                kind = {"video": "视频", "audio": "音频", "muxed": "音视频"}.get(tr.kind, tr.kind)
+                duration = " · " + human_time(tr.duration) if tr.duration > 0 else ""
+                info(f"下载中 · {plan.kind.upper()} {kind} · {len(tr.segments)} 段{duration}")
                 files = dl.download_track(tr, plan.refresher)
                 downloaded[label] = files
                 seg_stats[label] = (max(0, len(files) - bool(tr.init_url)), len(tr.segments))
+            merged_size = sum(os.path.getsize(path) for files in downloaded.values() for path in files)
+            check_space(storage.directory_space(parent), "合并目录", merged_size,
+                        merge_peak(plan, out_path, merged_size))
             with tempfile.TemporaryDirectory(prefix=".vdl-stage-", dir=parent) as stage:
                 candidate = os.path.join(stage, os.path.basename(out_path))
                 info("合并分片并封装…")
@@ -4226,10 +4324,10 @@ def process_segments(args, ffmpeg, ffprobe, client, plan, out_path, engine) -> D
                 result = finish_output(candidate, out_path, plan, ffmpeg, ffprobe, args,
                                        seg_stats, engine=engine)
         except (Exception, KeyboardInterrupt):
-            warn(f"任务未完成，已保留分片：{workdir}")
+            report_recovery(workdir, plan, args)
             raise
         if result.exit_code:
-            warn(f"已保留分片：{workdir}")
+            report_recovery(workdir, plan, args, result=result)
         elif args.keep_parts:
             info(f"按要求保留分片目录：{workdir}（--keep-parts）")
         else:
@@ -4270,7 +4368,7 @@ def preview_address(url: str) -> str:
 def preview_candidates(candidates: tuple[VideoCandidate, ...]) -> None:
     print(f"正文视频（{len(candidates)} 个）")
     for index, video in enumerate(candidates, 1):
-        print(f"  {index}. {preview_address(video.url)}")
+        print(f"  {index}. {candidate_label(video)}")
 
 
 def choose_videos(candidates: tuple[VideoCandidate, ...]) -> tuple[int, ...]:
@@ -4300,6 +4398,17 @@ def preview_quality(video: Variant | DashTrack | ExternalFormat | None) -> str:
     if isinstance(video, Variant) and video.name:
         return video.name
     return "未知"
+
+
+def preview_selected_quality(plan: DownloadPlan, quality: str) -> str:
+    label = "原始文件" if plan.kind == "direct" else preview_quality(plan.selected_video)
+    limit = quality_limit(quality)
+    height = selected_height(plan.selected_video)
+    if limit and not height:
+        return f"{label}（下载后核对 {limit}p 上限）"
+    if 0 < height < limit:
+        return f"{label}（{limit}p 不可用）"
+    return label
 
 
 def preview_transfer(concurrency: int | None, rate: float | None, args,
@@ -4361,7 +4470,8 @@ def preview_strategy(plan: DownloadPlan, engine: str, concurrency: int, concurre
 
 def preview_title(plan: DownloadPlan) -> str:
     if plan.candidates:
-        address = f"#{plan.candidate_index} {preview_address(plan.candidates[plan.candidate_index - 1].url)}"
+        video = plan.candidates[plan.candidate_index - 1]
+        address = f"#{plan.candidate_index} {video.title or preview_address(video.url)}"
     else:
         address = preview_address(plan.source_url)
     return f"{plan.title} · {address}" if plan.title else address
@@ -4381,6 +4491,15 @@ def preview_selection_changed(request: DownloadRequest, plan: DownloadPlan) -> b
     )
 
 
+def available_output(stem: str, extension: str) -> str:
+    path = f"{stem}.{extension}"
+    index = 2
+    while os.path.lexists(path):
+        path = f"{stem} ({index}).{extension}"
+        index += 1
+    return path
+
+
 def preview_output(plan: DownloadPlan, request: DownloadRequest, output: str | None,
                    extension: str) -> tuple[str, bool]:
     if request.output_path is not None and output == request.output_path:
@@ -4393,6 +4512,13 @@ def preview_output(plan: DownloadPlan, request: DownloadRequest, output: str | N
         # 使用页面上的原编号，单选、子集和全选共用同一路径。
         base = plan.title or media_filename_stem(default_output_name(request.source_url)) or "video"
         name = f"{base} - {plan.candidate_index:02d}"
+        title = plan.candidates[plan.candidate_index - 1].title
+        if title:
+            # 老版本只使用页面标题和原编号。沿用旧断点路径，归属仍由 get_workdir 核验。
+            numbered = available_output(os.path.join(os.path.dirname(legacy), name), extension)
+            if os.path.isfile(os.path.join(numbered + ".parts", _JOB_MARKER)):
+                return numbered, True
+            name = f"{plan.candidate_index:02d} - {title}"
     else:
         if not os.path.lexists(legacy) and os.path.isfile(os.path.join(legacy + ".parts", _JOB_MARKER)):
             return legacy, True
@@ -4402,12 +4528,7 @@ def preview_output(plan: DownloadPlan, request: DownloadRequest, output: str | N
         name = media_filename_stem(urllib.parse.unquote(basename))
 
     stem = os.path.join(os.path.dirname(legacy), name) if name else os.path.splitext(legacy)[0]
-    path = f"{stem}.{extension}"
-    index = 2
-    while os.path.lexists(path):
-        path = f"{stem} ({index}).{extension}"
-        index += 1
-    return path, True
+    return available_output(stem, extension), True
 
 
 def confirm_preview(
@@ -4442,17 +4563,16 @@ def confirm_preview(
 
         if show:
             videos = preview_formats(plan)
-            quality = "原始文件" if plan.kind == "direct" else preview_quality(plan.selected_video)
+            quality = preview_selected_quality(plan, args.quality)
             if len(videos) > 1:
                 labels = tuple(dict.fromkeys(preview_quality(video) for video in videos))
                 displayed = "、".join(labels[:6])
                 quality += f"（可选 {displayed}{' 等' if len(labels) > 6 else ''}）"
             existing = "（已有目标，校验通过后更新）" if os.path.lexists(path) else ""
-            duration = human_time(plan.duration) if plan.duration > 0 else "未知"
-            total = plan.direct_source.total if plan.direct_source else None
-            if isinstance(plan.selected_video, ExternalFormat):
-                total = plan.selected_video.total
-            size = human_size(total) if total is not None else "未知"
+            current = plan.candidates[plan.candidate_index - 1] if plan.candidates else None
+            seconds = plan.duration or (candidate_duration(current) if current else 0)
+            duration = human_time(seconds) if seconds > 0 else "未知"
+            size = preview_size(plan)
             strategy = preview_strategy(plan, engine, use_concurrency, allow_concurrency)
             if allow_rate:
                 strategy += f" · 限速目标 {use_rate:g} KiB/s" if use_rate else " · 不限速"
@@ -4462,6 +4582,7 @@ def confirm_preview(
                   f"  清晰度     {quality}\n"
                   f"  时长       {duration}    大小 {size}\n"
                   f"  下载策略   自动 · {strategy}\n"
+                  f"  下载校验   {args.verify}\n"
                   f"  保存到     {path}{existing}")
             options = ["[回车] 开始下载"]
             if choose_candidate and len(plan.candidates) > 1:
@@ -4473,7 +4594,7 @@ def confirm_preview(
             if allow_concurrency or allow_rate:
                 options.append("[2] 调整下载策略")
             options.extend(("[3] 改保存位置", "[q] 退出"))
-            choice = preview_input("   ".join(options) + "\n> ").lower()
+            choice = preview_input(menu(options)).lower()
         else:
             choice = ""
 
@@ -4483,6 +4604,7 @@ def confirm_preview(
             request.concurrency = None if lost_concurrency else concurrency
             request.rate_limit = None if lost_rate else rate
             request.accept(plan, reconfirmed=show)
+            request.quality = args.quality
             return plan
         if choice == "2" and (allow_concurrency or allow_rate):
             concurrency, rate = preview_transfer(concurrency, rate, args,
@@ -4509,11 +4631,17 @@ def confirm_preview(
                     warn(f"无法选择该视频：{exc}")
         elif choice == "1" and len(videos) > 1:
             selection = preview_choice(tuple(preview_quality(video) for video in videos), "可用清晰度")
-            if selection is not None and videos[selection] != plan.selected_video:
+            if selection is not None:
                 try:
-                    plan = choose_video(plan, videos[selection])
+                    if videos[selection] != plan.selected_video:
+                        plan = choose_video(plan, videos[selection])
                 except VDLError as exc:
                     warn(f"无法选择该清晰度：{exc}")
+                    continue
+                # 当前视频保留具体档位，切换或多选时只沿用用户主动选择的高度上限。
+                height = selected_height(plan.selected_video)
+                if height:
+                    args.quality = str(height)
         else:
             warn("请输入当前菜单中的选项")
 
@@ -4536,14 +4664,35 @@ def preview_native(client, url: str, args, request: DownloadRequest, engine: str
         return dataclasses.replace(plan, candidates=candidates, candidate_index=index,
                                    direct_source=direct, title=page_title)
 
-    pinned = previous.selected_video if previous else None
-    match = next((video for video in preview_formats(found)
-                  if representation_identity(video) == representation_identity(pinned)), None)
-    plan = native_plan(found, candidate_index, match)
-
     def choose_candidate(index: int) -> DownloadPlan:
         choice = resolve_video(client, candidates[index], args.quality, want_info=True, preview=True)
         return native_plan(choice, index + 1)
+
+    pinned = previous.selected_video if previous else None
+    match = next((video for video in preview_formats(found)
+                  if representation_identity(video) == representation_identity(pinned)), None)
+    if request.quality:
+        args.quality = request.quality
+    try:
+        plan = native_plan(found, candidate_index, match)
+    except SelectionError as exc:
+        if match is not None or not quality_limit(args.quality):
+            raise
+        if previous is not None:
+            # 回落后只剩超限档位，交给 confirm_preview 展示差异并重新确认。
+            args.quality = "best"
+            plan = native_plan(found, candidate_index)
+        elif len(candidates) > 1:
+            # 只让用户决定是否换视频，不探测整页或放宽上限。
+            warn(f"视频 #{candidate_index} 无法按当前画质下载，{exc}。可选择其他视频或按 q 退出")
+            indexes = choose_videos(candidates)
+            if not indexes:
+                raise DownloadCancelled
+            if len(indexes) > 1:
+                return VideoBatch(candidates, indexes, page_title)
+            plan = choose_candidate(indexes[0] - 1)
+        else:
+            raise SelectionError(f"{exc}。如需取消上限，请用 -q best 重试") from exc
 
     return confirm_preview(plan, args, request, engine,
                            choose_video=lambda choice, video: native_plan(choice, choice.candidate_index, video),
@@ -4562,7 +4711,7 @@ def process_native(
         global _ACTIVE_CLIENT
         _ACTIVE_CLIENT = client
     elif not getattr(args, "quiet", False):
-        info(f"网络：{client.describe_route()}")
+        dbg(f"网络：{client.describe_route()}")
 
     if request.interactive:
         args = argparse.Namespace(**vars(args))
@@ -4598,7 +4747,7 @@ def process_batch(batch: VideoBatch, request: DownloadRequest, args, ffmpeg, ffp
 
     # 先确定每个目标。保留预览过的清单、画质和探测结果，避免再次解析或换源。
     prepared = []
-    failed = set()
+    outcomes = dict.fromkeys(batch.indexes, VideoOutcome())
     status = 0
     for index in batch.indexes:
         item = DownloadRequest(request.source_url)
@@ -4614,14 +4763,13 @@ def process_batch(batch: VideoBatch, request: DownloadRequest, args, ffmpeg, ffp
             prepared.append((plan, item))
         except (VDLError, OSError) as exc:
             fail(f"视频 #{index} 解析失败：{exc}")
-            failed.add(index)
             status = 1
 
     if request.interactive and prepared:
-        print(f"\n批量下载预览 · {len(prepared)} 个视频")
+        print(f"\n批量下载预览 · {len(prepared)} 个视频 · 校验 {args.verify}")
         for plan, _ in prepared:
-            quality = "原始文件" if plan.kind == "direct" else preview_quality(plan.selected_video)
-            print(f"  #{plan.candidate_index} {plan.kind.upper()} · {quality}"
+            quality = preview_selected_quality(plan, args.quality)
+            print(f"  #{plan.candidate_index} {plan.kind.upper()} · {quality} · 大小 {preview_size(plan)}"
                   f" → {plan.output_path}")
         while preview_input("[回车] 确认下载   [q] 退出\n> "):
             warn("请输入当前菜单中的选项")
@@ -4629,37 +4777,42 @@ def process_batch(batch: VideoBatch, request: DownloadRequest, args, ffmpeg, ffp
         client.preflight = False
 
     # 单项失败继续下一项，不让外层引擎把整个页面换源或重新下载。
-    for plan, item in prepared:
-        info(f"下载视频 #{plan.candidate_index}")
+    succeeded = 0
+    for position, (plan, item) in enumerate(prepared, 1):
+        title = plan.candidates[plan.candidate_index - 1].title
+        waiting = len(prepared) - position
+        failed = len(batch.indexes) - waiting - succeeded - 1
+        label = f"下载视频 #{plan.candidate_index}" + (f" {title}" if title else "")
+        info(f"{label} · 已完成 {succeeded} · 失败 {failed} · 等待 {waiting}")
         try:
             result = download_native(plan, item, args, ffmpeg, ffprobe, client, engine)
             result.report()
+            outcomes[plan.candidate_index] = result.outcome()
+            succeeded += result.exit_code == 0
             status = max(status, result.exit_code)
-            if result.exit_code:
-                failed.add(plan.candidate_index)
         except (VDLError, OSError) as exc:
             fail(f"视频 #{plan.candidate_index} 下载失败：{exc}")
-            failed.add(plan.candidate_index)
             status = max(status, 1)
     total = len(batch.indexes)
-    summary = f"批量下载成功 {total - len(failed)}/{total}"
-    failed_candidates = tuple(i for i in batch.indexes if i in failed)
+    failed_candidates = tuple(i for i, video in outcomes.items() if not video.success)
+    summary = f"批量下载成功 {total - len(failed_candidates)}/{total}"
     if failed_candidates and args.batch_file is None:
         summary += "。重试本页失败项可用 --candidate " + ",".join(map(str, failed_candidates))
-    return DownloadResult(status, engine, "批量", message=summary, failed_candidates=failed_candidates)
+        summary += "。若顺序有变化，请先用 --info 核对编号"
+    return DownloadResult(status, engine, "批量", message=summary, failed_candidates=failed_candidates,
+                          videos=tuple(outcomes.values()))
 
 
 def download_native(plan: DownloadPlan, request: DownloadRequest, args, ffmpeg, ffprobe,
                     client, engine: str) -> DownloadResult:
     if plan.note:
-        info(plan.note)
+        dbg(plan.note)
 
     out_path = plan.output_path
     assert out_path is not None
-    info(f"输出: {out_path}")
+    dbg(f"输出: {out_path}")
 
     if plan.kind == "direct":
-        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
         dl = Downloader(
             client,
             os.path.dirname(out_path) or ".",
@@ -4669,8 +4822,8 @@ def download_native(plan: DownloadPlan, request: DownloadRequest, args, ffmpeg, 
         )
         media_url = plan.source_url or plan.tracks[0].segments[0].url or request.source_url
         if media_url != request.source_url:
-            info(f"实际下载地址: {media_url[:120]}")
-        with lock_output(out_path):
+            dbg(f"实际下载地址: {preview_address(media_url)[:120]}")
+        with writing_output(out_path):
             source = plan.direct_source or probe_direct(client, media_url)
             workdir = get_workdir(out_path, plan, args, source)
             candidate = os.path.join(workdir, "media")
@@ -4681,6 +4834,7 @@ def download_native(plan: DownloadPlan, request: DownloadRequest, args, ffmpeg, 
                         while preview_input("[回车] 继续   [q] 退出\n> "):
                             warn("请输入当前菜单中的选项")
                         request.concurrency = 1
+                info("下载中 · 直链")
                 dl.download_direct(
                     media_url, candidate, source,
                     before_single_stream=confirm_single_stream if request.interactive else None,
@@ -4688,10 +4842,10 @@ def download_native(plan: DownloadPlan, request: DownloadRequest, args, ffmpeg, 
                 result = finish_output(candidate, out_path, plan, ffmpeg, ffprobe, args,
                                        engine=engine)
             except (Exception, KeyboardInterrupt):
-                warn(f"已保留直链断点：{workdir}")
+                report_recovery(workdir, plan, args, source=source)
                 raise
             if result.exit_code:
-                warn(f"已保留直链断点：{workdir}")
+                report_recovery(workdir, plan, args, source=source, result=result)
             else:
                 clean_parts(workdir, plan)
             return result
@@ -4717,13 +4871,16 @@ def preview_external(url: str, args, request: DownloadRequest, metadata: dict) -
         separate_audio = audio if entry.get("acodec") == "none" else None
         if request.require_audio and not separate_audio and entry.get("acodec") in (None, "none"):
             continue
-        video_size = _int(entry.get("filesize"))
-        audio_size = _int(separate_audio.get("filesize")) if separate_audio else 0
-        has_size = video_size > 0 and (not separate_audio or audio_size > 0)
+        streams = [entry, separate_audio] if separate_audio else [entry]
+        sizes = [_int(stream.get("filesize")) for stream in streams]
+        estimated = not all(size > 0 for size in sizes)
+        if estimated:
+            sizes = [size or _int(stream.get("filesize_approx")) for size, stream in zip(sizes, streams)]
+        total = sum(sizes) if all(size > 0 for size in sizes) else None
         options.append(ExternalFormat(
             entry["format_id"], separate_audio["format_id"] if separate_audio else None,
             _int(entry.get("height")), _int(_float(entry.get("tbr")) * 1000),
-            str(entry.get("protocol") or ""), video_size + audio_size if has_size else None,
+            str(entry.get("protocol") or ""), total, estimated,
         ))
     if not options:
         raise UnsupportedError("yt-dlp 未返回可确认的视频格式")
@@ -4761,28 +4918,32 @@ def process_ytdlp(url: str, args, ffmpeg: str | None, ffprobe: str | None,
         plan = DownloadPlan("external", [], 0.0, url)
         out_path, plan.create_output_only = preview_output(plan, request, request.output_path or args.output, "mp4")
     assert out_path is not None
-    info(f"输出: {out_path}（yt-dlp 引擎）")
+    dbg(f"输出: {out_path}（yt-dlp 引擎）")
     parent = os.path.dirname(out_path)
-    os.makedirs(parent, exist_ok=True)
-    with lock_output(out_path):
+    with writing_output(out_path):
+        size, estimated = download_size(plan)
+        merging = selected_format and selected_format.audio_id
+        check_space(storage.directory_space(parent), "下载目录", 0 if estimated else size or 0,
+                    (size or 0) * (2 if merging else 1))
+        os.makedirs(parent, exist_ok=True)
         workdir = tempfile.mkdtemp(prefix=".vdl-ytdlp-", suffix=".parts", dir=parent)
         try:
+            info("下载中 · yt-dlp 传输与封装")
             candidate = run_ytdlp(
                 url, workdir, args.quality, args.referer, args.user_agent,
                 args.header or [], args.cookie_file, concurrency=args.concurrency,
                 metadata=metadata, selected_format=selected_format,
             )
+            result = finish_output(candidate, out_path, plan, ffmpeg, ffprobe, args,
+                                   engine="yt-dlp", require_audio=request.require_audio)
         except (Exception, KeyboardInterrupt):
             if os.listdir(workdir):
-                warn(f"已保留 yt-dlp 临时文件：{workdir}")
+                warn(f"已保留 yt-dlp 临时文件：{workdir}。重试将使用新目录，不会自动续传")
             else:
                 os.rmdir(workdir)
             raise
-        try:
-            return finish_output(candidate, out_path, plan, ffmpeg, ffprobe, args,
-                                 engine="yt-dlp", require_audio=request.require_audio)
-        finally:
-            shutil.rmtree(workdir, ignore_errors=True)
+        shutil.rmtree(workdir, ignore_errors=True)
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -4832,8 +4993,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="只处理清单指定行，如 2,5-7（从 1 起，空行和注释也计入行号）")
     p.add_argument("-o", "--output",
                    help="输出文件或目录（覆盖 VDL_DOWNLOAD_DIR 及配置，内置目录 ~/Downloads）")
-    p.add_argument("-q", "--quality", default="best",
-                   help="清晰度: best/worst 或具体高度如 1080/720（默认 best）")
+    p.add_argument("-q", "--quality", default=DEFAULT_QUALITY,
+                   help="清晰度 best/worst 或高度上限如 1080/720p（默认 %(default)s）")
     p.add_argument("-c", "--concurrency", type=int, default=DEFAULT_CONCURRENCY,
                    help="分片并发数（默认 %(default)s）")
     p.add_argument("--rate-limit", type=float, default=0, metavar="KIBPS",
@@ -4861,8 +5022,8 @@ def build_parser() -> argparse.ArgumentParser:
     g2.add_argument("--info", action="store_true", help="只列出清晰度/轨道，不下载")
     g2.add_argument("--yes", action="store_true", help="跳过下载预览和确认")
     g2.add_argument("--no-verify", action="store_true", help="跳过下载后校验")
-    g2.add_argument("--verify", choices=["quick", "full", "deep"], default="full",
-                    help="校验级别（默认 full：含全量解码检查）")
+    g2.add_argument("--verify", choices=VERIFY_LEVELS, default=DEFAULT_VERIFY,
+                    help="下载校验级别（默认 %(default)s），独立复验默认 full")
     g2.add_argument("--verify-file", metavar="PATH", nargs="+", action="extend",
                     help="只复验一个或多个已有媒体文件，可配合 --verify 使用")
     g2.add_argument("--ffmpeg", help="ffmpeg 路径（也可用 VDL_FFMPEG 环境变量）")
@@ -5095,7 +5256,7 @@ def filter_hls_renditions(candidates: tuple[VideoCandidate, ...], completed: dic
                     children.add(urllib.parse.urljoin(url, uri))
         except Exception as exc:  # 浏览器可能已释放响应体，保留无法确认关系的候选。
             dbg(f"无法核对 HLS 子清单：{exc}")
-    return tuple(VideoCandidate(urls) for video in candidates
+    return tuple(dataclasses.replace(video, urls=urls) for video in candidates
                  if (urls := tuple(url for url in video.urls if url not in children)))
 
 
@@ -5231,7 +5392,7 @@ def browser_sniff_media(page_url: str, args, timeout: float = 45.0, *,
             if (low.endswith((".m3u8", ".mpd", ".mp4", ".flv", ".webm", ".mkv", ".m4v"))
                     and not _is_preview_media(u)):
                 captured.append(u)
-                dbg(f"网络层嗅探到媒体请求: {u[:110]}")
+                dbg(f"网络层嗅探到媒体请求: {preview_address(u)[:110]}")
 
         try:
             page.on("request", _on_request)
@@ -5239,7 +5400,7 @@ def browser_sniff_media(page_url: str, args, timeout: float = 45.0, *,
         except Exception:  # noqa: BLE001
             pass
 
-        info(f"浏览器嗅探：打开播放页 {page_url[:110]}")
+        info(f"浏览器嗅探：打开播放页 {preview_address(page_url)[:110]}")
         try:
             page.goto(
                 page_url,
@@ -5478,7 +5639,7 @@ def _browser_path(url: str, args, ffmpeg: str | None, ffprobe: str | None,
             if not getattr(args, "tty", False) or getattr(args, "no_login", False):
                 raise LoginRequiredError(
                     f"需要登录：{exc}\n"
-                    f"请在终端运行：\n  vdl --browser-login '{url}'\n"
+                    "请在终端运行以下命令，将 URL 换成原播放页地址：\n  vdl --browser-login 'URL'\n"
                     "（当前是非交互环境，vdl 不会自动打开登录窗口）"
                 ) from exc
             warn(f"{exc}；打开登录窗口…")
@@ -5515,7 +5676,7 @@ def _browser_path(url: str, args, ffmpeg: str | None, ffprobe: str | None,
     native_args.cookie_origin = url
     for index, address in indexed:
         if not args.info:
-            info(f"候选 #{index}: {address[:140]}")
+            info(f"候选 #{index}: {preview_address(address)[:140]}")
         before = request.plan
         try:
             return process_native(address, native_args, ffmpeg, ffprobe, request=request,
@@ -5552,8 +5713,8 @@ def _browser_path(url: str, args, ffmpeg: str | None, ffprobe: str | None,
     raise VDLError("浏览器候选失败：\n  " + "\n  ".join(errors[-6:]))
 
 
-def run_url(url: str, args, ffmpeg: str | None, ffprobe: str | None) -> DownloadResult:
-    request = DownloadRequest(url, interactive=getattr(args, "interactive", False))
+def run_url(request: DownloadRequest, args, ffmpeg: str | None, ffprobe: str | None) -> DownloadResult:
+    url = request.source_url
     engine = args.engine
     if engine == "yt-dlp":
         return process_ytdlp(url, args, ffmpeg, ffprobe, request)
@@ -5658,7 +5819,7 @@ def create_user_config() -> int:
         fail(f"无法创建配置文件 {os.path.abspath(config_path())}（{exc.strerror}）")
         return 1
     ok(f"已创建 {os.path.abspath(path)}")
-    info("编辑 download_dir 和 concurrency 后，运行 vdl --doctor 核对生效的设置。")
+    info("可编辑 download_dir、concurrency、quality 和 verify，运行 vdl --doctor 核对设置。")
     return 0
 
 
@@ -5698,9 +5859,11 @@ def doctor() -> int:
     invalid_dir = os.path.lexists(directory) and not os.path.isdir(directory)
     if invalid_dir:
         warn("下载目录已被其他文件占用，请修改默认目录。")
-    concurrency = settings.get("concurrency", DEFAULT_CONCURRENCY)
-    source = "配置文件" if "concurrency" in settings else "内置"
-    info(f"默认并发 {concurrency}（{source}）")
+    for key, label, default in (("concurrency", "并发", DEFAULT_CONCURRENCY),
+                                ("quality", "清晰度", DEFAULT_QUALITY),
+                                ("verify", "下载校验", DEFAULT_VERIFY)):
+        source = "配置文件" if key in settings else "内置"
+        info(f"默认{label} {settings.get(key, default)}（{source}）")
 
     ffmpeg_ok = check_media_tool("ffmpeg")
     if not ffmpeg_ok:
@@ -5812,12 +5975,14 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "referer", None):
         args.referer = normalize_url(args.referer)
     overall = 0
+    started = time.monotonic()
+    totals = VideoTotals()
+    unknown = 0
     failed_inputs: dict[int, tuple[int, ...]] = {}
     for idx, (source_number, raw_url) in enumerate(entries, 1):
         url = normalize_url(raw_url)
         if url != raw_url:
             warn("检测到 URL 里的 shell 转义符，已自动还原（终端粘贴常见）")
-            dbg(f"还原后: {url}")
         if batch_mode:
             print()
             try:
@@ -5825,9 +5990,12 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError:
                 fail(f"第 {source_number} 个地址格式无效")
                 failed_inputs[source_number] = ()
+                unknown += 1
                 overall = max(overall, 1)
                 continue
-            print(paint(f"===== [{idx}/{total}] {label}", _C.BOLD + _C.BLU))
+            completed = idx - 1 - len(failed_inputs)
+            status = f"已完成 {completed} · 失败 {len(failed_inputs)} · 等待 {total - idx}"
+            log(paint(f"[{idx}/{total}] {label} · {status}", _C.BOLD + _C.BLU))
         session = load_session(url)
         if session:
             expiry = session_expiry(session)
@@ -5840,12 +6008,21 @@ def main(argv: list[str] | None = None) -> int:
                     warn(f"{session.get('host')} 的会话快照将在 "
                          f"{left / 86400:.1f} 天后过期，建议重新登录")
             dbg(f"会话: {session.get('host')}（{len(session.get('cookies') or [])} 个 cookie）")
+        request = DownloadRequest(url, interactive=args.interactive)
         failed_candidates = ()
+        result = None
         try:
-            result = run_url(url, args, ffmpeg, ffprobe)
-            result.report()
+            if not args.info:
+                info("解析中…")
+            result = run_url(request, args, ffmpeg, ffprobe)
+            result.report(None if batch_mode else time.monotonic() - started)
             rc = result.exit_code
             failed_candidates = result.failed_candidates
+            if result.videos:
+                for video in result.videos:
+                    totals.add(video)
+            elif batch_mode and not args.info:
+                totals.add(result.outcome())
         except DownloadCancelled:
             info("已取消下载")
             rc = 0
@@ -5872,22 +6049,30 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             close_active_client()
         if rc != 0:
+            if result is None and batch_mode and not args.info:
+                if request.plan is None:
+                    unknown += 1
+                else:
+                    totals.add(VideoOutcome())
             failed_inputs[source_number] = failed_candidates
             overall = max(overall, rc)
     if batch_mode:
         action = "查询" if args.info else "下载"
         info(f"{action}结果 {total - len(failed_inputs)}/{total} 个地址成功")
-        if failed_inputs:
-            label = "清单失败行号" if args.batch_file is not None else "失败的输入编号"
-            warn(f"{label} " + ",".join(map(str, failed_inputs)))
-            if args.batch_file is not None:
-                whole = [str(n) for n, videos in failed_inputs.items() if not videos]
-                if whole:
-                    info("保留原选集，重试整行可用 --lines " + ",".join(whole))
-                for number, videos in failed_inputs.items():
-                    if videos:
-                        info(f"重试本行失败项，选择参数改为 --lines {number} --candidate "
-                             + ",".join(map(str, videos)))
+    if not args.info and (batch_mode or totals.count):
+        report_video_totals(totals, unknown, time.monotonic() - started)
+    if batch_mode and failed_inputs:
+        label = "清单失败行号" if args.batch_file is not None else "失败的输入编号"
+        warn(f"{label} " + ",".join(map(str, failed_inputs)))
+        if args.batch_file is not None:
+            info("按原清单和页内顺序重试。顺序有变化时先用 --info 核对编号")
+            whole = [str(n) for n, videos in failed_inputs.items() if not videos]
+            if whole:
+                info("保留原选集，重试整行可用 --lines " + ",".join(whole))
+            for number, videos in failed_inputs.items():
+                if videos:
+                    info(f"重试本行失败项，选择参数改为 --lines {number} --candidate "
+                         + ",".join(map(str, videos)))
     return overall
 
 

@@ -37,6 +37,7 @@ class ConfigTests(unittest.TestCase):
     def test_no_file_uses_defaults_without_creating_it(self):
         args = self.parse()
         self.assertEqual(args.concurrency, 16)
+        self.assertEqual((args.quality, args.verify), ("best", "full"))
         self.assertIsNone(args.output)
         self.assertIn("未找到", self.notices[0])
         self.assertIn("vdl --init-config", self.notices[0])
@@ -47,7 +48,8 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, VDL_DOWNLOAD_DIR=str(self.home / "Movies")):
             self.assertEqual(init_config(), str(self.file))
         self.assertEqual(json.loads(self.file.read_text(encoding="utf-8")),
-                         {"download_dir": "~/Downloads", "concurrency": 16})
+                         {"download_dir": "~/Downloads", "concurrency": 16,
+                          "quality": "best", "verify": "full"})
         self.assertFalse((self.home / "Downloads").exists())
 
     def test_init_and_load_share_custom_path(self):
@@ -88,6 +90,30 @@ class ConfigTests(unittest.TestCase):
         args = self.parse("-o", "other.mp4", "-c", "48")
         self.assertEqual((args.output, args.concurrency), ("other.mp4", 48))
         self.assertFalse(self.notices)
+
+    def test_quality_and_verification_can_be_overridden(self):
+        for quality in ("best", "worst", "720p", "1080", 480):
+            with self.subTest(quality=quality):
+                self.write(quality=quality, verify="deep")
+                args = self.parse()
+                self.assertEqual((args.quality, args.verify), (str(quality), "deep"))
+                args = self.parse("-q", "360", "--verify", "quick")
+                self.assertEqual((args.quality, args.verify), ("360", "quick"))
+                self.assertTrue(self.parse("--no-verify").no_verify)
+        self.assertFalse(self.notices)
+
+    def test_bad_download_preference_only_falls_back_for_that_field(self):
+        for bad in (True, 0, -1, 1.5, None, [], "auto", "0p", "secret-720"):
+            with self.subTest(bad=bad):
+                self.write(quality=bad, verify="quick", concurrency=2)
+                args = self.parse()
+                self.assertEqual((args.quality, args.verify, args.concurrency), ("best", "quick", 2))
+                self.assertIn("quality", self.notices[-1])
+        self.write(quality="worst", verify="secret-skip")
+        args = self.parse()
+        self.assertEqual((args.quality, args.verify, args.no_verify), ("worst", "full", False))
+        self.assertIn("verify", self.notices[-1])
+        self.assertNotIn("secret", str(self.notices))
 
     def test_bad_file_never_echoes_contents(self):
         self.file.parent.mkdir(parents=True)

@@ -54,6 +54,29 @@ class CandidateExtractionTests(unittest.TestCase):
         ])
         self.assertEqual(videos[0].urls[1], "https://example.com/a.webm")
 
+    def test_titles_follow_source_groups_and_exact_json_urls(self):
+        page = "https://example.com/"
+        html = """<video data-title="构图 / 基础" data-episode="5">
+                  <source src="/v.mp4?item=1"><source src="/backup.webm"></video>
+                  <video src="/v.mp4?item=2"></video><video src="/v.mp4?item=3"></video>
+                  <script type="application/ld+json">[
+                    {"@type":"VideoObject","name":"色彩","contentUrl":"/v.mp4?item=3","duration":"PT2M"},
+                    {"@type":"VideoObject","name":"光线","contentUrl":"/v.mp4?item=2"}
+                  ]</script>"""
+        for observed in (None, [page + "v.mp4?item=2"]):
+            videos = discovery.extract_video_candidates(html, page, observed=observed)
+            self.assertEqual([v.title for v in videos], ["第5集 构图 _ 基础", "光线", "色彩"])
+            self.assertEqual(videos[0].urls, (page + "v.mp4?item=1", page + "backup.webm"))
+            self.assertIn("02:00", vdl.candidate_label(videos[2]))
+
+    def test_conflicting_or_signed_labels_do_not_name_videos(self):
+        html = """<video title="lesson 1" src="/one.mp4"></video>
+                  <video title="lesson 2" src="/one.mp4"></video>
+                  <video title="/v.mp4?token=private" src="/v.mp4?token=private"></video>"""
+        videos = discovery.extract_video_candidates(html, "https://example.com/")
+        self.assertEqual([v.title for v in videos], [None, None])
+        self.assertEqual(vdl.candidate_label(videos[1]), "example.com/v.mp4")
+
     def test_script_links_do_not_split_a_video_source_group(self):
         page = "https://example.com/"
         html = """<script>var a="https://example.com/a.webm", b="https://example.com/a.mp4"</script>

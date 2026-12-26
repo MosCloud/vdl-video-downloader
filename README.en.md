@@ -43,20 +43,24 @@ If a new terminal cannot find `vdl`, add the `export` line to your shell configu
 
 ## Common commands
 
-The download preview appears only for a single URL with no options in an interactive terminal. **The prompts and help text are in Chinese.** Press `1` to choose a quality when available or `3` to change the destination. On pages with multiple videos, press Enter (`回车`) for the current video, `v` to select several, or `a` to select all.
+The preview appears only for a single URL with no options in an interactive terminal. **Prompts and help are in Chinese.** Press `1` to choose a quality when multiple options are available. Press `3` to change the destination. For multiple videos, the numbered list shows titles and episode numbers when available. Press **Enter** (`回车`) for the current video, `v` to select several, or `a` to select all.
+
+**Your quality choice sets the height limit for other videos on this page.** If you select 720p and then choose all, each remaining video uses the highest available quality up to 720p. If no option fits, vdl stops that item.
 
 **Download options, multiple URLs, pipes, and redirection skip the preview.** Run these examples from the project directory.
 
 | Task | Command |
 |---|---|
-| List videos and quality options without downloading | `./vdl 'URL' --info` |
+| List videos and quality options for the current item | `./vdl 'URL' --info` |
 | Skip the preview and use the defaults | `./vdl 'URL' --yes` |
 | Choose a quality up to 720p and save to a folder | `./vdl 'URL' -q 720 -o ./videos/` |
 | Download videos 1 and 3 through 5 on the page | `./vdl 'URL' --candidate 1,3-5` |
 | Download all videos on the page | `./vdl 'URL' --all` |
 | Check an existing file without modifying it | `./vdl --verify-file 'video.mp4'` |
 
-vdl uses the video title when available and adds a suffix like `(2)` to avoid overwriting files. End a new directory path with `/` when using `-o`. **If you specify an exact filename for a single video, vdl may replace that file after verification passes.**
+**Videos keep their original numbers on the page.** For example, selecting only the third video gives you `03 - Lighting.mp4`. If its title is unavailable, vdl uses the page title, as in `Photography - 03.mp4`. Automatic naming adds `(2)` and similar suffixes to avoid overwrites. Resumed downloads keep the original path when possible.
+
+End new directory paths with `/` when using `-o`. **If you specify an exact filename for a single video, vdl may replace that file after verification passes.**
 
 ## Batch downloads and retries
 
@@ -66,7 +70,7 @@ Save one HTTP or HTTPS URL per line in a UTF-8 file named `urls.txt`. By default
 ./vdl -a urls.txt --all -o ./videos/
 ```
 
-If a download fails, vdl continues with the others and prints retry options at the end. For example, to retry only **video 3 on the page listed on line 2**, run the following command.
+If one item fails, vdl continues with the rest. The summary counts successful URLs and videos separately and shows which items to retry. If only **video 3 on the page listed on line 2** failed, retry just that video.
 
 ```sh
 ./vdl -a urls.txt --lines 2 --candidate 3 -o ./videos/
@@ -76,9 +80,11 @@ If a download fails, vdl continues with the others and prints retry options at t
 
 ## Resuming and verifying downloads
 
-- **Interrupted download?** Keep the `.parts` directory and rerun the same command with the same quality and destination. vdl reuses data it can match to the source. Resuming a direct download also requires server support.
-- **Transfer at 100%?** Merging or verification may still be in progress. The default `full` check decodes the entire video. Read the final summary for the saved path, verification results, and skipped checks.
-- **Verification failed?** vdl preserves the existing file. Use `--verify-file` to check for damage locally. Without the original manifest, this check cannot tell whether any source segments are missing.
+- **Check free space before downloading.** The preview marks estimates with `约`. Downloads can proceed when the size is unknown. Merging may need extra space. vdl warns when space looks tight and stops on a confirmed shortfall. Free up space or choose another folder.
+- **When the transfer reaches 100%**, merging or verification may still be in progress. Solid blocks show transfer progress. Narrow terminals prioritize numbers. Set `NO_COLOR=1` to disable colors. When yt-dlp downloads separate tracks, the byte count and speed refer to the current track. Redirected logs record key stages and results on separate lines.
+- **After an interruption**, check the message for retained segments or temporary data. Leave the `.parts` folder in place and retry with the same options and destination. vdl reuses only data it can match to the source. Direct downloads need server support to resume.
+- **Check the saved path and verification results.** The summary distinguishes complete downloads, samples, and files with missing segments. Look for warnings or checks that could not run. Failed verification leaves existing files intact.
+- **To check a local file**, use `--verify-file`. It leaves the file unchanged and defaults to `full` regardless of download preferences. Without the original manifest, it cannot tell whether source segments are missing.
 
 ### Exit codes
 
@@ -91,16 +97,20 @@ If a download fails, vdl continues with the others and prints retry options at t
 
 ## FAQ
 
-**How do I change the default folder and concurrency?** Run `./vdl --init-config` to create a configuration file. It preserves any existing file. Edit `~/Library/Application Support/vdl/config.json`, then check the active settings with `./vdl --doctor`.
+**How do I set download preferences?** Run `./vdl --init-config` to create a configuration file. It preserves any existing file. Edit `~/Library/Application Support/vdl/config.json`, then run `./vdl --doctor` to check the active values and their sources.
 
 ```json
 {
   "download_dir": "~/Movies/vdl",
-  "concurrency": 8
+  "concurrency": 8,
+  "quality": "720p",
+  "verify": "full"
 }
 ```
 
-Concurrency defaults to 16 and accepts 1–32 in the configuration file. The `-o` and `-c` options take precedence. Use `VDL_CONFIG` to select a different configuration file or `VDL_DOWNLOAD_DIR` to override the configured directory.
+- `concurrency` defaults to 16 and accepts 1–32. `quality` defaults to `best`. Use `worst` or a height limit such as `720` or `"720p"` instead.
+- `verify` defaults to `full`, which decodes the entire video. `quick` skips full decoding. `deep` also checks frames near the start and end. Use `--no-verify` to skip verification for one download.
+- `-o`, `-c`, `-q`, and `--verify` override the configuration. `VDL_CONFIG` selects a different config file. For the destination, vdl checks `-o`, `VDL_DOWNLOAD_DIR`, and the configured `download_dir` in that order, then falls back to `~/Downloads`.
 
 **The video plays in my browser. Why can't vdl find it?** Use the page URL and avoid copying a `blob:` URL. For dynamic pages, try `./vdl 'URL' --engine browser --info` with Chrome and Playwright installed.
 

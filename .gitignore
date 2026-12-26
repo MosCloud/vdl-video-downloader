@@ -1,0 +1,41 @@
+# Python 运行期产物
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境（用 requirements.txt 复现）
+.venv/
+.venv
+venv/
+
+# 下载产物与分片临时目录
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.flv
+*.ts
+*.m4s
+*.parts/
+*.part.*
+*.merged.tmp
+
+# 校验/调试临时文件
+*.log
+*.tmp
+*.bak
+*.orig
+
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# 编辑器
+.idea/
+.vscode/
+*.swp

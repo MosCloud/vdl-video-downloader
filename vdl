@@ -1,0 +1,23 @@
+#!/bin/sh
+# vdl 启动器：自动定位自身真实路径，用同目录 .venv 的 python 运行 vdl.py，
+# 并把 static-ffmpeg 解出的 ffmpeg/ffprobe 目录放到 PATH 最前面。
+set -e
+
+# 解析符号链接（可被 ~/.local/bin/vdl 软链到别处）
+SELF="$0"
+while [ -L "$SELF" ]; do
+    LINK=$(readlink "$SELF")
+    case "$LINK" in
+        /*) SELF="$LINK" ;;
+        *) SELF="$(dirname "$SELF")/$LINK" ;;
+    esac
+done
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+
+PY="$SELF_DIR/.venv/bin/python"
+[ -x "$PY" ] || PY=$(command -v python3)
+
+FFBIN=$(ls -d "$SELF_DIR"/.venv/lib/python*/site-packages/static_ffmpeg/bin/*/ 2>/dev/null | head -1 || true)
+[ -n "$FFBIN" ] && PATH="$FFBIN:$PATH" && export PATH
+
+exec "$PY" "$SELF_DIR/vdl.py" "$@"

@@ -136,10 +136,10 @@ class MediaHandler(SimpleHTTPRequestHandler):
             body = body[:280 * 1024]
         try:
             if not range_header and self.server.direct_probed and self.server.direct_mode == "stall":
-                self.wfile.write(body[:512 * 1024])
+                self.wfile.write(body[:self.server.stall_offset])
                 self.server.direct_stalled.set()
                 self.server.release_direct.wait(10)
-                body = body[512 * 1024:]
+                body = body[self.server.stall_offset:]
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -148,7 +148,7 @@ class MediaHandler(SimpleHTTPRequestHandler):
         pass
 
 
-class LocalCLI(unittest.TestCase):
+class LocalMedia(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not FFMPEG:
@@ -198,6 +198,7 @@ class LocalCLI(unittest.TestCase):
         self.server.content_disposition = None
         self.server.direct_mode = "valid"
         self.server.direct_probed = False
+        self.server.stall_offset = 512 * 1024
         self.server.direct_stalled = threading.Event()
         self.server.release_direct = threading.Event()
         self.server.etag = '"fixture-a"'
@@ -241,6 +242,8 @@ class LocalCLI(unittest.TestCase):
     def check_exit(self, result, expected):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
+
+class LocalCLI(LocalMedia):
     def cli_with_fault(self, path, script):
         return subprocess.run(
             [sys.executable, "-B", "-c", script + f"""

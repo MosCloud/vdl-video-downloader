@@ -8,6 +8,9 @@ import sys
 import threading
 import time
 import unicodedata
+from collections.abc import Callable
+
+from vdl_core.results import TransferProgress
 
 
 class _C:
@@ -157,14 +160,18 @@ def _draw(line: str, final: bool) -> None:
 class _Progress:
     """按单调时钟限频，续传的旧数据只计入完成量。"""
     segments = False
+    interval = 0.2
 
-    def __init__(self, label: str, total: int | None, quiet: bool = False):
+    def __init__(self, label: str, total: int | None, quiet: bool = False,
+                 on_progress: Callable[[TransferProgress], None] | None = None):
         self.label = label
         self.total = total
         self.done = self.nbytes = self.reused = 0
-        self.active = not quiet and sys.stdout.isatty()
+        self.on_progress = on_progress
+        self.active = not quiet and (on_progress is not None or sys.stdout.isatty())
         self.started = self.last = time.monotonic()
         self.lock = threading.Lock()
+        self._reporter: threading.Thread | None = None
         self.hinted = False
 
     def _advance(self, units: int, received: int) -> None:
@@ -173,12 +180,12 @@ class _Progress:
             self.nbytes += received
             if not received:
                 self.reused += units
-            if self.active and self.done != self.total:
+            if self.active and self._reporter is None and self.done != self.total:
                 self._render(final=False)
 
     def _render(self, final: bool) -> None:
         now = time.monotonic()
-        if not final and now - self.last < 0.2:
+        if not final and self._reporter is None and now - self.last < self.interval:
             return
         self.last = now
         elapsed = now - self.started
@@ -187,6 +194,10 @@ class _Progress:
         eta = None
         if speed and self.total and self.done < self.total and measured:
             eta = (self.total - self.done) * elapsed / measured
+        if self.on_progress is not None:
+            self.on_progress(TransferProgress("segment" if self.segments else "byte",
+                                              self.done, self.total, self.nbytes, speed, eta))
+            return
         line = progress_line(self.done, self.total, speed, eta, segments=self.segments,
                              columns=shutil.get_terminal_size().columns)
         _draw(line, final)
@@ -200,6 +211,30 @@ class _Progress:
             with self.lock:
                 self._render(final=True)
                 self.active = False
+
+    def __enter__(self):
+        # 下一次读取或分片完成可能要等很久。App 定时读取最新计数，终端仍随写入刷新。
+        if self.active and self.on_progress is not None:
+            self._stop = threading.Event()
+            self._reporter = threading.Thread(target=self._report, daemon=True)
+            self._reporter.start()
+        return self
+
+    def _report(self) -> None:
+        last = 0
+        while not self._stop.wait(self.interval):
+            with self.lock:
+                # 轨道终值只由 finish 发送一次，避免多轨累计时重复计数。
+                if self.active and self.done not in (last, self.total):
+                    self._render(final=False)
+                    last = self.done
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._reporter is not None:
+            self._stop.set()
+            self._reporter.join()
+        if exc_type is None:
+            self.finish()
 
 
 class ByteProgress(_Progress):

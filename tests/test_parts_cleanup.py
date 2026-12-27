@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import argparse
 import os
 import shutil
 import sys
@@ -21,7 +20,8 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-import vdl  # noqa: E402
+from vdl_core import task  # noqa: E402
+from vdl_core.engine import DownloadPlan, Segment, TrackJob, VDLError  # noqa: E402
 
 
 class DummyClient:
@@ -31,25 +31,6 @@ class DummyClient:
         return "直连（测试桩）"
 
 
-def _make_args(out_path: str, keep: bool = False, no_resume: bool = False) -> argparse.Namespace:
-    return argparse.Namespace(
-        output=out_path,
-        quality="best",
-        info=False,
-        max_segments=0,
-        engine="native",
-        concurrency=6,
-        no_resume=no_resume,
-        keep_parts=keep,
-        max_failures=8,
-        allow_partial=False,
-        workdir=None,
-        quiet=False,
-        verify="quick",
-        no_verify=True,
-    )
-
-
 def run_case(name: str, *, fail: bool, keep: bool = False, no_resume: bool = False) -> bool:
     """跑一个分支，返回"临时目录是否仍然存在"。"""
     tmp = tempfile.mkdtemp(prefix="vdlt_")
@@ -57,17 +38,17 @@ def run_case(name: str, *, fail: bool, keep: bool = False, no_resume: bool = Fal
     parts = out_path + ".parts"
 
     saved = {
-        k: getattr(vdl, k, None)
+        k: getattr(task, k, None)
         for k in ("make_client", "build_plan", "Downloader", "finalize")
     }
     try:
-        vdl.make_client = lambda args, url=None: DummyClient()
-        vdl.build_plan = lambda client, url, q, want_info=False, candidate=0: vdl.DownloadPlan(
+        task.make_client = lambda args, url=None: DummyClient()
+        task.build_plan = lambda client, url, q, want_info=False, candidate=0: DownloadPlan(
             "hls",
             [
-                vdl.TrackJob(
+                TrackJob(
                     kind="muxed",
-                    segments=[vdl.Segment(index=0, url="https://example.invalid/seg0.ts")],
+                    segments=[Segment(index=0, url="https://example.invalid/seg0.ts")],
                     duration=4.0,
                     label="main",
                 )
@@ -86,7 +67,7 @@ def run_case(name: str, *, fail: bool, keep: bool = False, no_resume: bool = Fal
                 with open(seg, "wb") as fh:
                     fh.write(b"x" * 100)
                 if fail:
-                    raise vdl.VDLError("测试桩：模拟分片下载失败")
+                    raise VDLError("测试桩：模拟分片下载失败")
                 return [seg]
 
         def fake_finalize(ffmpeg, plan, downloaded, out_path):
@@ -94,11 +75,13 @@ def run_case(name: str, *, fail: bool, keep: bool = False, no_resume: bool = Fal
                 fh.write(b"y" * 200)
             return out_path
 
-        vdl.Downloader = FakeDownloader
-        vdl.finalize = fake_finalize
+        task.Downloader = FakeDownloader
+        task.finalize = fake_finalize
 
         try:
-            vdl.process_native("https://example.invalid/x.m3u8", _make_args(out_path, keep, no_resume), None, None)
+            args = task.TaskOptions(output=out_path, engine="native", concurrency=6, verify="quick",
+                                    no_verify=True, keep_parts=keep, no_resume=no_resume)
+            task.process_native("https://example.invalid/x.m3u8", args, None, None)
             exc = None
         except BaseException as e:  # noqa: BLE001
             exc = e
@@ -112,7 +95,7 @@ def run_case(name: str, *, fail: bool, keep: bool = False, no_resume: bool = Fal
     finally:
         for k, v in saved.items():
             if v is not None:
-                setattr(vdl, k, v)
+                setattr(task, k, v)
         shutil.rmtree(tmp, ignore_errors=True)
 
 

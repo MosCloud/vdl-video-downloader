@@ -56,6 +56,7 @@ The preview appears only for a single URL with no options in an interactive term
 | Choose a quality up to 720p and save to a folder | `./vdl 'URL' -q 720 -o ./videos/` |
 | Download videos 1 and 3 through 5 on the page | `./vdl 'URL' --candidate 1,3-5` |
 | Download all videos on the page | `./vdl 'URL' --all` |
+| Verify or sign in for this download in a separate Chrome window | `./vdl 'URL' --browser-manual` |
 | Check an existing file without modifying it | `./vdl --verify-file 'video.mp4'` |
 
 **Videos keep their original numbers on the page.** For example, selecting only the third video gives you `03 - Lighting.mp4`. If its title is unavailable, vdl uses the page title, as in `Photography - 03.mp4`. Automatic naming adds `(2)` and similar suffixes to avoid overwrites. Resumed downloads keep the original path when possible.
@@ -114,7 +115,12 @@ If one item fails, vdl continues with the rest. The summary counts successful UR
 
 **The video plays in my browser. Why can't vdl find it?** Use the page URL and avoid copying a `blob:` URL. For dynamic pages, try `./vdl 'URL' --engine browser --info` with Chrome and Playwright installed.
 
-**Does the page require sign-in?** Follow the prompts in the browser window. vdl saves the site's session locally. Run `./vdl --browser-logout 'URL'` to remove it.
+**Stuck on a Cloudflare check or sign-in page?** When you run `vdl 'URL'` in an interactive terminal, vdl can open a separate Chrome window if the page needs your input. Complete the check **within five minutes**. If the site still asks you to sign in, do so in the same window and leave it open. vdl continues on that page.
+
+- **For this task only**, run `./vdl 'URL' --browser-manual` to open the window and download after verification. Add `--info` to inspect the results without saving a video. This requires a single URL and Google Chrome in the Applications folder on macOS. Your saved session stays unchanged.
+- **To reuse a sign-in later**, run `./vdl --browser-login 'URL'` to save the site's session locally. Remove it with `./vdl --browser-logout 'URL'`.
+
+Scripts and `--no-login` suppress automatic browser windows. An explicit `--browser-manual` still opens one.
 
 **How do I check my installation?** Run `./vdl --doctor` to see the version, paths, and dependencies. Use `./vdl --help` for all options. Remove personal paths, private links, and sign-in details before sharing any output.
 

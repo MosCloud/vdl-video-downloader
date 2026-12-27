@@ -27,6 +27,10 @@ RESULT = "VDL_BENCHMARK "
 def worker(root, url, engine, destination):
     sys.path.insert(0, root)
     import vdl
+    if (Path(root) / "vdl_core/task.py").is_file():
+        from vdl_core import task
+    else:
+        task = vdl  # 仍可测量拆分前的版本。
 
     stages = {stage: 0.0 for stage in ("plan", "download", "mux", "verify")}
     active = set()
@@ -48,13 +52,13 @@ def worker(root, url, engine, destination):
 
         setattr(owner, name, timed)
 
-    measure(vdl, "build_plan", "plan")
-    probe_owner = vdl if hasattr(vdl, "probe_direct") else vdl.Downloader
+    measure(task, "build_plan", "plan")
+    probe_owner = task if hasattr(task, "probe_direct") else task.Downloader
     measure(probe_owner, "probe_direct", "download")
-    measure(vdl.Downloader, "download_direct", "download")
-    measure(vdl.Downloader, "download_track", "download")
-    measure(vdl, "finalize", "mux")
-    measure(vdl, "verify_output", "verify")
+    measure(task.Downloader, "download_direct", "download")
+    measure(task.Downloader, "download_track", "download")
+    measure(task, "finalize", "mux")
+    measure(task, "verify_output", "verify")
     start = time.perf_counter()
     code = vdl.main([url, "--engine", engine, "--verify", "full", "-o", destination])
     print(RESULT + json.dumps({

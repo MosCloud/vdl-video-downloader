@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import vdl
-from vdl_core import storage
+from vdl_core import engine, storage, task
 
 
 def free_bytes(size):
@@ -98,6 +98,22 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(self.client.open_stream.call_args.args[1]["Range"], "bytes=8-")
         self.assertEqual(self.output.read_bytes(), b"0123456789")
 
+    def test_app_fast_direct_does_not_keep_small_reads_for_entire_file(self):
+        data = bytes(range(256)) * 8192
+        self.direct(len(data))
+        response = BytesIO(data)
+        response.status = 200
+        response.headers = {"Content-Length": str(len(data)), "ETag": self.plan.direct_source.etag}
+        response.read = Mock(wraps=response.read)
+        self.client.open_stream.return_value = response
+        progress = []
+        self.request.on_progress = progress.append
+        self.assertEqual(self.download().exit_code, 0)
+        self.assertEqual(self.output.read_bytes(), data)
+        self.assertEqual(progress[-1].received, len(data))
+        # 浏览器每次读取都需要一次进程往返。2 MiB 只需 4 次小块、7 次大块及 EOF。
+        self.assertLessEqual(response.read.call_count, 12)
+
     def test_direct_late_content_length_stops_before_read(self):
         self.direct(None, etag=None)
         response = BytesIO(b"data")
@@ -169,14 +185,14 @@ class StorageTests(unittest.TestCase):
         self.args.concurrency = 1
         self.track.segments.append(vdl.Segment(1, self.url))
         self.output.write_bytes(b"previous")
-        write = vdl._write_atomic
+        write = engine._write_atomic
 
         def write_first(path, data):
             if "seg_000001" in path:
                 raise OSError(errno.ENOSPC, "No space left on device")
             write(path, data)
 
-        with patch.object(vdl, "_write_atomic", side_effect=write_first):
+        with patch.object(engine, "_write_atomic", side_effect=write_first):
             with self.assertRaisesRegex(vdl.OutputError, "释放空间"):
                 self.download()
         self.assertEqual(self.output.read_bytes(), b"previous")
@@ -184,9 +200,9 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(Path(str(self.output) + ".parts", "main", "seg_000000.ts").read_bytes(), b"data")
 
     def test_yt_dlp_known_size_stops_after_metadata(self):
-        self.request.interactive = True
+        self.request.reviewer = vdl.TerminalReviewer()
         metadata = {"url": self.url, "format_id": "video", "filesize": 100}
-        with patch.object(vdl, "run_ytdlp", return_value=metadata) as run, free_bytes(99), \
+        with patch.object(task, "run_ytdlp", return_value=metadata) as run, free_bytes(99), \
                 patch("builtins.input", return_value=""), redirect_stdout(self.log), \
                 self.assertRaisesRegex(vdl.OutputError, "空间不足"):
             vdl.process_ytdlp(self.url, self.args, None, None, self.request)
@@ -195,7 +211,7 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(list(self.folder.iterdir()))
 
     def test_yt_dlp_estimate_includes_audio_and_is_advisory(self):
-        self.request.interactive = True
+        self.request.reviewer = vdl.TerminalReviewer()
         metadata = {"formats": [
             {"format_id": "v", "url": self.url, "acodec": "none", "filesize": 90},
             {"format_id": "a", "url": self.url, "vcodec": "none", "acodec": "aac", "filesize_approx": 10},
@@ -208,7 +224,7 @@ class StorageTests(unittest.TestCase):
             candidate.write_bytes(b"data")
             return str(candidate)
 
-        with patch.object(vdl, "run_ytdlp", side_effect=download), free_bytes(99), \
+        with patch.object(task, "run_ytdlp", side_effect=download), free_bytes(99), \
                 patch("builtins.input", return_value=""), redirect_stdout(self.log):
             result = vdl.process_ytdlp(self.url, self.args, None, None, self.request)
         self.assertEqual(result.exit_code, 0)
@@ -217,7 +233,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"data")
 
     def test_ffmpeg_disk_full_does_not_retry_other_flags(self):
-        with patch.object(vdl, "run_cmd", return_value=(1, "", "No space left on device")) as run:
+        with patch.object(engine, "run_cmd", return_value=(1, "", "No space left on device")) as run:
             with self.assertRaisesRegex(vdl.OutputError, "释放空间"):
                 vdl.remux("ffmpeg", ["input.ts"], str(self.output))
         run.assert_called_once()

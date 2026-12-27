@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from vdl_core.metadata import playback_page_title
+from vdl_core.metadata import playback_page_title, video_title
 
 
 class PageTitleTests(unittest.TestCase):
@@ -47,6 +47,33 @@ class PageTitleTests(unittest.TestCase):
                 '<meta property="og:title" content="在线观看">'
                 '<meta name="twitter:title" content="木工基础"><title>课程中心</title>')
         self.assertEqual(playback_page_title(html), "木工基础")
+
+    def test_video_details_heading_with_icon_and_ui_headings(self):
+        html = ('<title> 示例站 </title><h1><a class="logo">Free video</a></h1>'
+                '<div id="videodetails" class="videodetails-card">'
+                '<h4 class="login_register_header"><img src="images/icon.png">'
+                ' 身体协调训练第 2 课？ </h4></div>'
+                '<div id="videodetails"><h4 class="login_register_header">视频信息<br></h4></div>'
+                '<div id="videodetails"><h4 class="login_register_header">此视频留言<br></h4></div>'
+                '<div id="videodetails"><h2>Link</h2><h2>Embed</h2><h2>Social</h2></div>'
+                '<span class="video-title">相关推荐标题</span>')
+        self.assertEqual(playback_page_title(html), "身体协调训练第 2 课？")
+
+    def test_details_heuristic_does_not_override_main_heading_with_related_or_comments(self):
+        related = ('<h1>主标题</h1><div class="related-video-details">'
+                   '<h4>推荐视频</h4></div>')
+        self.assertEqual(playback_page_title(related), "主标题")
+        comments = ('<h1>正文标题</h1><div id="videodetails">'
+                    '<h4 class="login_register_header">Comments</h4></div>')
+        self.assertEqual(playback_page_title(comments), "正文标题")
+
+    def test_ui_title_filter_only_applies_to_details_source(self):
+        self.assertEqual(video_title("Link"), "Link")
+        self.assertEqual(video_title("Social"), "Social")
+        json_ld = ('<script type="application/ld+json">'
+                   '{"@type":"VideoObject","name":"Social"}</script>')
+        self.assertEqual(playback_page_title(json_ld), "Social")
+        self.assertEqual(playback_page_title('<title>Link</title>'), "Link")
 
     def test_filename_boundaries(self):
         self.assertEqual(playback_page_title('<h1>../课:1/2?</h1>'), "_课_1_2_")

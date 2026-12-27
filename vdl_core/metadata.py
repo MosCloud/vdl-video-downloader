@@ -26,6 +26,20 @@ _GENERIC_MEDIA_NAMES = frozenset((
     "just a moment...", "attention required", "播放器", "视频播放", "播放页",
 ))
 
+_GENERIC_TITLES = frozenset(title.casefold() for title in (
+    "在线播放", "在线观看", "视频", "视频详情", "播放", "视频播放器", "正在播放",
+))
+
+_DETAIL_UI_TITLES = frozenset(title.casefold() for title in (
+    "视频信息", "此视频留言", "视频评论", "评论", "留言",
+    "link", "embed", "social", "share", "chapters", "comment", "comments",
+))
+
+_DETAIL_REGION_RE = re.compile(r"(?:^|[\s_-])video[-_]?details?(?:$|[\s_-])", re.I)
+_NON_BODY_REGION_RE = re.compile(
+    r"(?:^|[\s_-])(?:related|recommend(?:ed)?|sidebar|footer|comments?)(?:$|[\s_-])", re.I
+)
+
 
 def media_filename_stem(value: object) -> str | None:
     if not isinstance(value, str) or "\ufffd" in value:
@@ -77,11 +91,22 @@ class _PageTitle(HTMLParser):
         self.capture = None
         self.nested = 0
         self.text: list[str] = []
+        self.region_stack: list[tuple[str, bool]] = []
 
     def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        labels = f"{values.get('class') or ''} {values.get('id') or ''}".lower()
+        is_void = tag in {
+            "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+            "meta", "param", "source", "track", "wbr",
+        }
+        if not is_void:
+            in_details_region = (not self.skip
+                                 and bool(_DETAIL_REGION_RE.search(labels))
+                                 and not _NON_BODY_REGION_RE.search(labels))
+            self.region_stack.append((tag, in_details_region))
         if self.skip:
             return
-        values = dict(attrs)
         if tag in ("aside", "nav", "svg", "style", "template", "footer"):
             self.skip = tag
         elif tag == "script":
@@ -99,11 +124,14 @@ class _PageTitle(HTMLParser):
             name = (values.get("property") or values.get("name") or "").lower()
             if name in ("og:title", "twitter:title", "og:site_name", "application-name") and values.get("content"):
                 self.metadata.setdefault(name, []).append(values["content"])
-        elif tag in ("title", "h1", "h2", "h3", "div", "p", "span"):
-            labels = (values.get("class") or "").lower().split() + [(values.get("id") or "").lower()]
+        elif tag in ("title", "h1", "h2", "h3", "h4", "h5", "h6", "div", "p", "span"):
+            label_tokens = labels.split()
+            in_details = any(flag for _, flag in self.region_stack)
+            details_heading = in_details and tag in ("h1", "h2", "h3", "h4", "h5", "h6")
             if (values.get("itemprop") == "headline"
-                    or {"video-title", "entry-title", "post-title", "video_title"}.intersection(labels)):
-                self.capture = (tag, "heading")
+                    or {"video-title", "entry-title", "post-title", "video_title"}.intersection(label_tokens)
+                    or details_heading):
+                self.capture = (tag, "details" if details_heading else "heading")
             elif tag in ("h1", "title"):
                 self.capture = (tag, tag)
 
@@ -112,6 +140,10 @@ class _PageTitle(HTMLParser):
             self.text.append(data)
 
     def handle_endtag(self, tag):
+        for index in range(len(self.region_stack) - 1, -1, -1):
+            if self.region_stack[index][0] == tag:
+                del self.region_stack[index:]
+                break
         if self.skip:
             if tag == self.skip:
                 self.skip = None
@@ -134,7 +166,7 @@ def video_title(raw: str, sites: set[str] | None = None) -> str | None:
         if value.casefold() == site:
             return None
         value = re.sub(r"\s*[-–—|_·]\s*" + re.escape(site) + "$", "", value, flags=re.I)
-    if value in ("在线播放", "在线观看", "视频", "视频详情", "播放", "视频播放器", "正在播放"):
+    if value.casefold() in _GENERIC_TITLES:
         return None
     return media_filename_stem(value)
 
@@ -148,8 +180,15 @@ def playback_page_title(html: str) -> str | None:
         return None
     sites = {" ".join(value.split()).casefold() for key in ("og:site_name", "application-name")
              for value in parser.metadata.get(key, []) if value.strip()}
-    for key in ("heading", "json", "h1", "og:title", "twitter:title", "title"):
-        names = {stem for value in parser.metadata.get(key, []) if (stem := video_title(value, sites))}
+    for key in ("details", "heading", "json", "h1", "og:title", "twitter:title", "title"):
+        names = set()
+        for value in parser.metadata.get(key, []):
+            stem = video_title(value, sites)
+            if not stem:
+                continue
+            if key == "details" and " ".join(value.split()).casefold() in _DETAIL_UI_TITLES:
+                continue
+            names.add(stem)
         if len(names) == 1:
             return names.pop()
     return None

@@ -7,6 +7,18 @@ import os
 
 
 @dataclass(frozen=True)
+class TransferProgress:
+    """单轨传输计数。已复用数据计入完成量，不计入本次接收字节。"""
+
+    unit: str
+    done: int
+    total: int | None
+    received: int
+    speed: float
+    eta: float | None
+
+
+@dataclass(frozen=True)
 class VideoOutcome:
     success: bool = False
     path: str | None = None

@@ -58,6 +58,7 @@ vdl --doctor
 | 选择不超过 720p 的最高画质，保存到指定目录 | `./vdl 'URL' -q 720 -o ./videos/` |
 | 下载第 1、3、4、5 个视频 | `./vdl 'URL' --candidate 1,3-5` |
 | 下载页面中的全部视频 | `./vdl 'URL' --all` |
+| 在独立 Chrome 窗口手动验证或登录，继续本次下载 | `./vdl 'URL' --browser-manual` |
 | 复验已有文件，保留原件 | `./vdl --verify-file 'video.mp4'` |
 
 **同页多视频保留原编号。** 例如只下载第 3 项，文件名为 `03 - 光线.mp4`。缺少单项标题时改用页面标题，如 `摄影课 - 03.mp4`。自动命名遇到重名会加 `(2)` 等后缀，续传时优先沿用原路径。
@@ -116,7 +117,12 @@ vdl --doctor
 
 **浏览器能播放，vdl 找不到视频？** 请复制播放页链接，避开 `blob:` 地址。动态页面可用 `./vdl 'URL' --engine browser --info` 查看，需要本机 Chrome 和 Playwright。
 
-**页面需要登录？** 按提示在浏览器窗口登录。vdl 会在本机保存该站的会话，可用 `./vdl --browser-logout 'URL'` 删除。
+**页面停在 Cloudflare 验证或登录提示？** 在交互终端运行 `vdl 'URL'`，遇到需要人工验证的播放页时，vdl 会按需打开独立的 Chrome 窗口。请在 **5 分钟内**完成验证。如果网站仍要求登录，请在同一窗口登录并保持页面打开。vdl 会沿用该页面继续任务。
+
+- **只用这一次**，可运行 `./vdl 'URL' --browser-manual` 直接打开窗口，验证后下载。只想查看结果时加 `--info`。人工验证仅支持单个链接，需要将 Google Chrome 安装在 macOS 的“应用程序”目录。它不会改写已保存的会话。
+- **希望下次复用登录状态**，运行 `./vdl --browser-login 'URL'` 保存该站的本机会话。用 `./vdl --browser-logout 'URL'` 删除。
+
+脚本和 `--no-login` 默认不弹窗。显式指定 `--browser-manual` 仍会打开窗口。
 
 **怎样排查安装问题？** 用 `./vdl --doctor` 查看版本、路径和依赖，用 `./vdl --help` 查看全部选项。分享输出前请隐去个人路径、私密链接和登录信息。
 
